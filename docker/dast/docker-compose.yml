@@ -507,6 +507,10 @@ services:
       JAVA_TOOL_OPTIONS: -Djava.util.prefs.userRoot=/home/zap/.ZAP
     depends_on:
       api-gateway: {condition: service_healthy}
+      # A Docker local-driver tmpfs is unmounted (and therefore cleared) when its
+      # final running consumer exits. Keep the raw capture mount attached until
+      # the post-exit, network-isolated sanitizer has read it.
+      dast-active-output-keeper: {condition: service_started}
     volumes:
       - ./zap:/zap/wrk:ro
       - ./reports/api-contracts:/zap/contracts:ro
@@ -519,6 +523,22 @@ services:
     tmpfs:
       - /tmp:mode=1777,uid=0,gid=0
       - /home/zap/.ZAP:mode=0700,uid=1000,gid=1000
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-active-output-keeper:
+    # Retains the RAM-only raw capture volume across ZAP's exit. It has no
+    # network, no credentials, and a read-only view of the diagnostics.
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-active-api]
+    user: "1000:1000"
+    entrypoint: ["python", "-c", "import time; time.sleep(3600)"]
+    volumes:
+      - dast-active-output:/dast/raw:ro
+    network_mode: none
+    read_only: true
+    tmpfs: [/tmp]
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     restart: "no"

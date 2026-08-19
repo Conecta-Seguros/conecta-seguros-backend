@@ -9,7 +9,7 @@ compose() {
 cleanup() {
   # Stop the only reader before removing any token-flow artifact. This also makes SIGINT/SIGTERM
   # fail closed rather than racing ZAP's atomic claim.
-  compose stop zap-active dast-active-monitor >/dev/null 2>&1 || true
+  compose stop zap-active dast-active-monitor dast-active-output-keeper >/dev/null 2>&1 || true
   compose rm -sf dast-active-token-runner >/dev/null 2>&1 || true
   # The token volume is RAM-only, but remove all lifecycle artifacts after its reader has stopped.
   compose --profile dast-active-token run --rm --no-deps --entrypoint /bin/sh dast-active-token-runner \
