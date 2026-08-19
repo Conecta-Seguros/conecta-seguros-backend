@@ -203,7 +203,7 @@ else:
     raise AssertionError("non-canonical discovery was accepted")
 
 now = int(time.time())
-valid_issuer_claims = {"iss": issuer, "aud": ["account", "clients-service"], "exp": now + 300, "nbf": now - 1, "iat": now - 1}
+valid_issuer_claims = {"iss": issuer, "aud": ["account", "clients-service"], "exp": now + 300, "iat": now - 1}
 valid_token, valid_jwks = signed_jwt(valid_issuer_claims)
 issuer_validator.validate_access_token(valid_token, valid_jwks, issuer, now=now)
 invalid_signature, _ = signed_jwt(valid_issuer_claims, tamper=True)
@@ -221,6 +221,9 @@ for invalid_claims in (
     {**valid_issuer_claims, "iss": f"{issuer}-other"},
     {**valid_issuer_claims, "exp": now - issuer_validator.CLOCK_SKEW_SECONDS - 1},
     {**valid_issuer_claims, "nbf": now + issuer_validator.CLOCK_SKEW_SECONDS + 1},
+    {**valid_issuer_claims, "nbf": "not-a-numeric-date"},
+    {**valid_issuer_claims, "nbf": float("nan")},
+    {**valid_issuer_claims, "nbf": float("inf")},
     {**valid_issuer_claims, "iat": now + issuer_validator.CLOCK_SKEW_SECONDS + 1},
     {**valid_issuer_claims, "nbf": now + issuer_validator.CLOCK_SKEW_SECONDS + 0.9},
     {**valid_issuer_claims, "iat": now + issuer_validator.CLOCK_SKEW_SECONDS + 0.9},
@@ -237,7 +240,7 @@ fractional_boundary_token, fractional_boundary_jwks = signed_jwt(fractional_boun
 issuer_validator.validate_access_token(fractional_boundary_token, fractional_boundary_jwks, issuer, now=now)
 for invalid_numeric_value in (Decimal("NaN"), Decimal("Infinity"), float("inf"), "123"):
     try:
-        issuer_validator.numeric_claim({"exp": invalid_numeric_value}, "exp")
+        issuer_validator.numeric_claim({"nbf": invalid_numeric_value}, "nbf")
     except issuer_validator.IssuerValidationError:
         pass
     else:

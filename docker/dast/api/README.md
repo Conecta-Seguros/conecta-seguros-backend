@@ -45,7 +45,8 @@ canonical discovery document and its `jwks_uri`, then validates the acquired acc
 cryptographically with the runtime image's OpenSSL command. The only accepted algorithm is `RS256`;
 `none`, unsupported algorithms, a missing/ambiguous `kid`, an unusable JWK, or an invalid signature
 block the proof. After signature verification it requires the canonical issuer, an audience that
-includes `clients-service`, and numeric `exp`, `nbf`, and `iat` claims. A documented 60-second clock
-skew applies consistently: expiration is rejected after the skew window, while future `nbf` and
-`iat` values are rejected beyond it. Its sanitized evidence contains only verification booleans,
+includes `clients-service`, and numeric `exp` and `iat` claims. `nbf` is optional, as permitted by
+JWT/Keycloak; when present, it must be a finite NumericDate. A documented 60-second clock skew
+applies consistently: expiration is rejected after the skew window, while future `nbf` and `iat`
+values are rejected beyond it. Its sanitized evidence contains only verification booleans,
 the canonical issuer, and the required audience—never the bearer token or decoded claims.

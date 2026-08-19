@@ -166,12 +166,12 @@ def validate_claims(claims: dict, issuer: str, now: int | Decimal) -> None:
     if not isinstance(audiences, list) or REQUIRED_AUDIENCE not in audiences or not all(isinstance(item, str) for item in audiences):
         raise IssuerValidationError("Keycloak issuer validation failed: access-token audience does not include clients-service.")
     expiration = numeric_claim(claims, "exp")
-    not_before = numeric_claim(claims, "nbf")
     issued_at = numeric_claim(claims, "iat")
+    not_before = numeric_claim(claims, "nbf") if "nbf" in claims else None
     current_time = Decimal(now)
     if expiration <= current_time - CLOCK_SKEW_SECONDS:
         raise IssuerValidationError("Keycloak issuer validation failed: access token is expired.")
-    if not_before > current_time + CLOCK_SKEW_SECONDS:
+    if not_before is not None and not_before > current_time + CLOCK_SKEW_SECONDS:
         raise IssuerValidationError("Keycloak issuer validation failed: access token is not yet valid.")
     if issued_at > current_time + CLOCK_SKEW_SECONDS:
         raise IssuerValidationError("Keycloak issuer validation failed: access token was issued in the future.")
