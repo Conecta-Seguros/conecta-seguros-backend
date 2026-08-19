@@ -1,0 +1,33 @@
+# This plan is deliberately inert. Do not enable it without explicit written authorization.
+env:
+  contexts:
+    - name: conecta-dast-gateway
+      urls:
+        - http://api-gateway:8080
+      includePaths:
+        - http://api-gateway:8080/api/v1/.*
+      excludePaths:
+        - http://api-gateway:8080/api/v1/payments/.*
+        - http://api-gateway:8080/api/v1/products/polizas/(renovar|reactivar|scheduler)/.*
+        - http://api-gateway:8080/api/v1/news/(archivos|descuentos)/.*
+
+jobs:
+  - type: openapi
+    parameters:
+      context: conecta-dast-gateway
+      # Set apiUrl and targetUrl only after confirming the approved service OpenAPI document.
+    enabled: false
+
+  - type: activeScan
+    parameters:
+      context: conecta-dast-gateway
+      url: http://api-gateway:8080/api/v1/
+      defaultStrength: Low
+      defaultThreshold: High
+      maxRuleDurationInMins: 2
+      maxScanDurationInMins: 10
+      delayInMs: 1000
+      threadPerHost: 1
+      maxAlertsPerRule: 5
+      injectPluginIdInHeader: true
+    enabled: false

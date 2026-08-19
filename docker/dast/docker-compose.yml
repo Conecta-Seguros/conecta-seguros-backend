@@ -1,0 +1,371 @@
+name: conecta-dast
+
+x-service-environment: &service-environment
+  SPRING_PROFILES_ACTIVE: prod
+  DB_PORT: "5432"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ""
+  EUREKA_SERVER_URL: http://${EUREKA_USERNAME:?Set EUREKA_USERNAME in docker/dast/.env}:${EUREKA_PASSWORD:?Set EUREKA_PASSWORD in docker/dast/.env}@discovery-server:8761/eureka/
+  EUREKA_CLIENT_DISABLE_DELTA: "true"
+  KEYCLOAK_ISSUER_URI: http://keycloak:8181/realms/${KEYCLOAK_REALM:?Set KEYCLOAK_REALM after creating the local test realm}
+  KEYCLOAK_JWK_SET_URI: http://keycloak:8181/realms/${KEYCLOAK_REALM:?Set KEYCLOAK_REALM after creating the local test realm}/protocol/openid-connect/certs
+  KEYCLOAK_TOKEN_URI: http://keycloak:8181/realms/${KEYCLOAK_REALM:?Set KEYCLOAK_REALM after creating the local test realm}/protocol/openid-connect/token
+  JWT_EXPIRATION: "900"
+  RATE_LIMIT_ENABLED: "true"
+  RATE_LIMIT_RPS: "5"
+  CORS_ALLOWED_ORIGINS: http://localhost:${DAST_GATEWAY_PORT:-18080}
+  DEPLOYMENT_ENV: dast-local
+  DEPLOYMENT_REGION: local
+  ZONE: isolated
+  APP_VERSION: dast-local
+
+services:
+  clients-db:
+    image: postgres:16.8-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${CLIENTS_DB_ADMIN_PASSWORD:?Set CLIENTS_DB_ADMIN_PASSWORD in docker/dast/.env}
+      POSTGRES_DB: clients_db
+      APP_DB_USERNAME: ${CLIENTS_DB_USERNAME:?Set CLIENTS_DB_USERNAME in docker/dast/.env}
+      APP_DB_PASSWORD: ${CLIENTS_DB_PASSWORD:?Set CLIENTS_DB_PASSWORD in docker/dast/.env}
+    volumes:
+      - clients-db-data:/var/lib/postgresql/data
+      - ./postgres/init-app-role.sh:/docker-entrypoint-initdb.d/10-init-app-role.sh:ro
+    networks: [clients-db-network]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  products-db:
+    image: postgres:16.8-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PRODUCTS_DB_ADMIN_PASSWORD:?Set PRODUCTS_DB_ADMIN_PASSWORD in docker/dast/.env}
+      POSTGRES_DB: products_db
+      APP_DB_USERNAME: ${PRODUCTS_DB_USERNAME:?Set PRODUCTS_DB_USERNAME in docker/dast/.env}
+      APP_DB_PASSWORD: ${PRODUCTS_DB_PASSWORD:?Set PRODUCTS_DB_PASSWORD in docker/dast/.env}
+    volumes:
+      - products-db-data:/var/lib/postgresql/data
+      - ./postgres/init-app-role.sh:/docker-entrypoint-initdb.d/10-init-app-role.sh:ro
+    networks: [products-db-network]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  payments-db:
+    image: postgres:16.8-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PAYMENTS_DB_ADMIN_PASSWORD:?Set PAYMENTS_DB_ADMIN_PASSWORD in docker/dast/.env}
+      POSTGRES_DB: payments_db
+      APP_DB_USERNAME: ${PAYMENTS_DB_USERNAME:?Set PAYMENTS_DB_USERNAME in docker/dast/.env}
+      APP_DB_PASSWORD: ${PAYMENTS_DB_PASSWORD:?Set PAYMENTS_DB_PASSWORD in docker/dast/.env}
+    volumes:
+      - payments-db-data:/var/lib/postgresql/data
+      - ./postgres/init-app-role.sh:/docker-entrypoint-initdb.d/10-init-app-role.sh:ro
+    networks: [payments-db-network]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  news-db:
+    image: postgres:16.8-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${NEWS_DB_ADMIN_PASSWORD:?Set NEWS_DB_ADMIN_PASSWORD in docker/dast/.env}
+      POSTGRES_DB: news_db
+      APP_DB_USERNAME: ${NEWS_DB_USERNAME:?Set NEWS_DB_USERNAME in docker/dast/.env}
+      APP_DB_PASSWORD: ${NEWS_DB_PASSWORD:?Set NEWS_DB_PASSWORD in docker/dast/.env}
+    volumes:
+      - news-db-data:/var/lib/postgresql/data
+      - ./postgres/init-app-role.sh:/docker-entrypoint-initdb.d/10-init-app-role.sh:ro
+    networks: [news-db-network]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  keycloak-db:
+    image: postgres:16.8-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${KEYCLOAK_DB_ADMIN_PASSWORD:?Set KEYCLOAK_DB_ADMIN_PASSWORD in docker/dast/.env}
+      POSTGRES_DB: keycloak_db
+      APP_DB_USERNAME: ${KEYCLOAK_DB_USERNAME:?Set KEYCLOAK_DB_USERNAME in docker/dast/.env}
+      APP_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?Set KEYCLOAK_DB_PASSWORD in docker/dast/.env}
+    volumes:
+      - keycloak-db-data:/var/lib/postgresql/data
+      - ./postgres/init-app-role.sh:/docker-entrypoint-initdb.d/10-init-app-role.sh:ro
+    networks: [keycloak-db-network]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7.4-alpine
+    command: redis-server --appendonly no --save ""
+    volumes: [redis-data:/data]
+    networks: [dast]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.1.4
+    command: start-dev
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak_db
+      KC_DB_USERNAME: ${KEYCLOAK_DB_USERNAME:?Set KEYCLOAK_DB_USERNAME in docker/dast/.env}
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?Set KEYCLOAK_DB_PASSWORD in docker/dast/.env}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USERNAME:?Set KEYCLOAK_ADMIN_USERNAME in docker/dast/.env}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?Set KEYCLOAK_ADMIN_PASSWORD in docker/dast/.env}
+      KC_HTTP_PORT: "8181"
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+      KC_HOSTNAME_STRICT: "false"
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+    networks: [dast, keycloak-db-network]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c \"{ printf 'HEAD /health/ready HTTP/1.0\\r\\n\\r\\n' >&0; grep 'HTTP/1.0 200'; } 0<>/dev/tcp/localhost/9000\""]
+      interval: 5s
+      timeout: 3s
+      start_period: 60s
+      retries: 24
+
+  keycloak-bootstrap:
+    image: quay.io/keycloak/keycloak:26.1.4
+    entrypoint: ["/bin/sh", "/opt/keycloak/dast/bootstrap.sh"]
+    environment:
+      KEYCLOAK_URL: http://keycloak:8181
+      KEYCLOAK_HEALTH_HOST: keycloak
+      KEYCLOAK_HEALTH_PORT: "9000"
+      KEYCLOAK_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USERNAME:?Set KEYCLOAK_ADMIN_USERNAME in docker/dast/.env}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?Set KEYCLOAK_ADMIN_PASSWORD in docker/dast/.env}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:?Set KEYCLOAK_REALM in docker/dast/.env}
+      DAST_REALM_MANAGEMENT_TOKEN: ${DAST_REALM_MANAGEMENT_TOKEN:?Set DAST_REALM_MANAGEMENT_TOKEN in docker/dast/.env}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:?Set KEYCLOAK_CLIENT_ID in docker/dast/.env}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?Set KEYCLOAK_CLIENT_SECRET in docker/dast/.env}
+      CLIENTS_SERVICE_INTERNAL_CLIENT_SECRET: ${CLIENTS_SERVICE_INTERNAL_CLIENT_SECRET:?Set CLIENTS_SERVICE_INTERNAL_CLIENT_SECRET in docker/dast/.env}
+      DAST_API_CLIENT_ID: ${DAST_API_CLIENT_ID:?Set DAST_API_CLIENT_ID in docker/dast/.env}
+      DAST_API_CLIENT_SECRET: ${DAST_API_CLIENT_SECRET:?Set DAST_API_CLIENT_SECRET in docker/dast/.env}
+      DAST_API_USERNAME: ${DAST_API_USERNAME:?Set DAST_API_USERNAME in docker/dast/.env}
+      DAST_API_PASSWORD: ${DAST_API_PASSWORD:?Set DAST_API_PASSWORD in docker/dast/.env}
+      DAST_API_REALM_ROLE: ${DAST_API_REALM_ROLE:?Set DAST_API_REALM_ROLE in docker/dast/.env}
+      DAST_GATEWAY_PORT: ${DAST_GATEWAY_PORT:-18080}
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    volumes:
+      - ./keycloak/bootstrap.sh:/opt/keycloak/dast/bootstrap.sh:ro
+    networks: [dast]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  discovery-server:
+    build: ../../discovery-server
+    hostname: discovery-server
+    environment:
+      SPRING_PROFILES_ACTIVE: k8s,dast
+      EUREKA_HOSTNAME: discovery-server
+      EUREKA_USERNAME: ${EUREKA_USERNAME:?Set EUREKA_USERNAME in docker/dast/.env}
+      EUREKA_PASSWORD: ${EUREKA_PASSWORD:?Set EUREKA_PASSWORD in docker/dast/.env}
+    networks: [dast]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8761/actuator/health/liveness"]
+      interval: 15s
+      timeout: 5s
+      start_period: 90s
+      retries: 10
+
+  clients-service:
+    build: ../../clients-service
+    hostname: clients-service
+    environment:
+      <<: *service-environment
+      DB_HOST: clients-db
+      DB_NAME: clients_db
+      DB_USERNAME: ${CLIENTS_DB_USERNAME:?Set CLIENTS_DB_USERNAME in docker/dast/.env}
+      DB_PASSWORD: ${CLIENTS_DB_PASSWORD:?Set CLIENTS_DB_PASSWORD in docker/dast/.env}
+    depends_on:
+      clients-db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      discovery-server: {condition: service_healthy}
+      keycloak-bootstrap: {condition: service_completed_successfully}
+    networks: [dast, clients-db-network]
+    healthcheck: &application-healthcheck
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8032/actuator/health/liveness"]
+      interval: 15s
+      timeout: 5s
+      start_period: 120s
+      retries: 10
+
+  products-service:
+    build: ../../products-service
+    hostname: products-service
+    environment:
+      <<: *service-environment
+      DB_HOST: products-db
+      DB_NAME: products_db
+      DB_USERNAME: ${PRODUCTS_DB_USERNAME:?Set PRODUCTS_DB_USERNAME in docker/dast/.env}
+      DB_PASSWORD: ${PRODUCTS_DB_PASSWORD:?Set PRODUCTS_DB_PASSWORD in docker/dast/.env}
+      CLIENTS_SERVICE_INTERNAL_CLIENT_SECRET: ${CLIENTS_SERVICE_INTERNAL_CLIENT_SECRET:?Set CLIENTS_SERVICE_INTERNAL_CLIENT_SECRET after configuring the test client}
+    depends_on:
+      products-db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      discovery-server: {condition: service_healthy}
+      keycloak-bootstrap: {condition: service_completed_successfully}
+    networks: [dast, products-db-network]
+    healthcheck:
+      <<: *application-healthcheck
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8033/actuator/health/liveness"]
+
+  payments-service:
+    build: ../../payments-service
+    hostname: payments-service
+    environment:
+      <<: *service-environment
+      DB_HOST: payments-db
+      DB_NAME: payments_db
+      DB_USERNAME: ${PAYMENTS_DB_USERNAME:?Set PAYMENTS_DB_USERNAME in docker/dast/.env}
+      DB_PASSWORD: ${PAYMENTS_DB_PASSWORD:?Set PAYMENTS_DB_PASSWORD in docker/dast/.env}
+    depends_on:
+      payments-db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      discovery-server: {condition: service_healthy}
+      keycloak-bootstrap: {condition: service_completed_successfully}
+    networks: [dast, payments-db-network]
+    healthcheck:
+      <<: *application-healthcheck
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8035/actuator/health/liveness"]
+
+  news-service:
+    build: ../../news-service
+    hostname: news-service
+    environment:
+      <<: *service-environment
+      DB_HOST: news-db
+      DB_NAME: news_db
+      DB_USERNAME: ${NEWS_DB_USERNAME:?Set NEWS_DB_USERNAME in docker/dast/.env}
+      DB_PASSWORD: ${NEWS_DB_PASSWORD:?Set NEWS_DB_PASSWORD in docker/dast/.env}
+      APP_SERVICES_API_GATEWAY_BASE_URL: http://api-gateway:8080
+    depends_on:
+      news-db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      discovery-server: {condition: service_healthy}
+      keycloak-bootstrap: {condition: service_completed_successfully}
+    networks: [dast, news-db-network]
+    healthcheck:
+      <<: *application-healthcheck
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8034/actuator/health/liveness"]
+
+  api-gateway:
+    build: ../../api-gateway
+    hostname: api-gateway
+    environment:
+      SPRING_PROFILES_ACTIVE: k8s
+      EUREKA_HOST: discovery-server
+      EUREKA_USERNAME: ${EUREKA_USERNAME:?Set EUREKA_USERNAME in docker/dast/.env}
+      EUREKA_PASSWORD: ${EUREKA_PASSWORD:?Set EUREKA_PASSWORD in docker/dast/.env}
+      EUREKA_CLIENT_DISABLE_DELTA: "true"
+      GATEWAY_HOSTNAME: api-gateway
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ""
+      KEYCLOAK_EXTERNAL_URI: http://keycloak:8181/realms/${KEYCLOAK_REALM:?Set KEYCLOAK_REALM after creating the local test realm}
+      KEYCLOAK_INTERNAL_URI: http://keycloak:8181/realms/${KEYCLOAK_REALM:?Set KEYCLOAK_REALM after creating the local test realm}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:?Set KEYCLOAK_CLIENT_ID after creating the local test realm}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?Set KEYCLOAK_CLIENT_SECRET after creating the local test realm}
+      ALLOWED_ORIGINS: http://localhost:${DAST_GATEWAY_PORT:-18080}
+    depends_on:
+      redis: {condition: service_healthy}
+      discovery-server: {condition: service_healthy}
+      clients-service: {condition: service_healthy}
+      products-service: {condition: service_healthy}
+      payments-service: {condition: service_healthy}
+      news-service: {condition: service_healthy}
+    ports:
+      - "127.0.0.1:${DAST_GATEWAY_PORT:-18080}:8080"
+    networks: [dast, dast-ingress]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8080/actuator/health/liveness"]
+      interval: 15s
+      timeout: 5s
+      start_period: 120s
+      retries: 10
+
+  zap-baseline:
+    # ZAP stable snapshot built 2026-08-07 from upstream commit 2665d972f6d587ba4773a95053ac39af3fdf8df9.
+    # Update this digest intentionally after validating the candidate image and its runtime UID/GID.
+    image: ghcr.io/zaproxy/zaproxy@sha256:781a2bdaea47324e7bab583e2263f21d257b0aee61ed51521a5be45f5f5081ef
+    profiles: [zap-baseline]
+    user: "1000:1000"
+    entrypoint: ["/zap/wrk/run-baseline.sh"]
+    environment:
+      DAST_BASELINE_CONSENT: ${DAST_BASELINE_CONSENT:-}
+    depends_on:
+      api-gateway: {condition: service_healthy}
+    volumes:
+      - ./zap:/zap/wrk:ro
+      - ./reports:/zap/reports
+    networks: [dast]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,uid=0,gid=0
+      - /home/zap/.ZAP:mode=0700,uid=1000,gid=1000
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+
+volumes:
+  clients-db-data: {name: conecta_dast_clients_db_data}
+  products-db-data: {name: conecta_dast_products_db_data}
+  payments-db-data: {name: conecta_dast_payments_db_data}
+  news-db-data: {name: conecta_dast_news_db_data}
+  keycloak-db-data: {name: conecta_dast_keycloak_db_data}
+  redis-data: {name: conecta_dast_redis_data}
+
+networks:
+  dast:
+    name: conecta_dast_network
+    driver: bridge
+    internal: true
+  dast-ingress:
+    name: conecta_dast_ingress_network
+    driver: bridge
+  clients-db-network:
+    name: conecta_dast_clients_db_network
+    driver: bridge
+    internal: true
+  products-db-network:
+    name: conecta_dast_products_db_network
+    driver: bridge
+    internal: true
+  payments-db-network:
+    name: conecta_dast_payments_db_network
+    driver: bridge
+    internal: true
+  news-db-network:
+    name: conecta_dast_news_db_network
+    driver: bridge
+    internal: true
+  keycloak-db-network:
+    name: conecta_dast_keycloak_db_network
+    driver: bridge
+    internal: true

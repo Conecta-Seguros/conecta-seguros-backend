@@ -1,0 +1,47 @@
+env:
+  contexts:
+    - name: conecta-dast-gateway
+      urls:
+        - http://api-gateway:8080
+      includePaths:
+        - http://api-gateway:8080/.*
+      excludePaths:
+        - http://api-gateway:8080/api/v1/payments/.*
+        - http://api-gateway:8080/api/v1/products/polizas/(renovar|reactivar|scheduler)/.*
+        - http://api-gateway:8080/api/v1/news/(archivos|descuentos)/.*
+        - http://api-gateway:8080/actuator/.*
+        - http://api-gateway:8080/eureka/.*
+
+jobs:
+  - type: passiveScan-config
+    parameters:
+      scanOnlyInScope: true
+      maxAlertsPerRule: 10
+
+  - type: spider
+    parameters:
+      context: conecta-dast-gateway
+      url: http://api-gateway:8080/
+      maxDuration: 2
+      maxDepth: 3
+      maxChildren: 10
+      threadCount: 1
+      postForm: false
+      processForm: false
+      parseGit: false
+      parseDsStore: false
+      parseSVNEntries: false
+      userAgent: Conecta-Seguros-DAST-Baseline/1.0
+
+  - type: passiveScan-wait
+    parameters:
+      maxDuration: 5
+
+  - type: report
+    parameters:
+      template: risk-confidence-html
+      reportDir: /zap/reports
+      reportFile: baseline-report.html
+      reportTitle: Conecta Seguros local DAST baseline
+      reportDescription: Unauthenticated passive baseline against the isolated local gateway.
+      displayReport: false
