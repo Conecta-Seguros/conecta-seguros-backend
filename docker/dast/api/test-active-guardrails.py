@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Offline guardrail checks for the consent-gated active API artifacts."""
+
+import base64
+from decimal import Decimal
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULE_PATH = ROOT / "api" / "prepare-active-token.py"
+spec = importlib.util.spec_from_file_location("prepare_active_token", MODULE_PATH)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(module)
+
+SANITIZER_PATH = ROOT / "api" / "sanitize-active-output.py"
+sanitizer_spec = importlib.util.spec_from_file_location("sanitize_active_output", SANITIZER_PATH)
+sanitizer = importlib.util.module_from_spec(sanitizer_spec)
+assert sanitizer_spec.loader is not None
+sanitizer_spec.loader.exec_module(sanitizer)
+
+ISSUER_VALIDATOR_PATH = ROOT / "api" / "validate-keycloak-issuer.py"
+issuer_validator_spec = importlib.util.spec_from_file_location("validate_keycloak_issuer", ISSUER_VALIDATOR_PATH)
+issuer_validator = importlib.util.module_from_spec(issuer_validator_spec)
+assert issuer_validator_spec.loader is not None
+issuer_validator_spec.loader.exec_module(issuer_validator)
+
+
+def contract(method: str = "get", count: int = 40) -> bytes:
+    operations = module.APPROVED_OPERATIONS[:count]
+    paths = {path: {} for _, path in operations}
+    for approved_method, path in operations:
+        paths[path][method if method != "get" else approved_method.lower()] = {"responses": {"200": {"description": "OK"}}}
+    return json.dumps({"openapi": "3.1.0", "servers": [{"url": "http://api-gateway:8080"}], "paths": paths}, sort_keys=True).encode()
+
+
+def assert_rejected(payload: bytes, manifest: dict) -> None:
+    try:
+        module.validate_contract(payload, manifest)
+    except module.GuardrailError:
+        return
+    raise AssertionError("unsafe contract was accepted")
+
+
+def assert_plan_rejected(mutated: str) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        candidate = Path(directory) / "active-api-scan.template.yaml"
+        candidate.write_text(mutated, encoding="utf-8")
+        original_path = module.PLAN_PATH
+        module.PLAN_PATH = candidate
+        try:
+            try:
+                module.validated_plan()
+            except module.GuardrailError:
+                return
+            raise AssertionError("unsafe active plan was accepted")
+        finally:
+            module.PLAN_PATH = original_path
+
+
+def jwt(claims: dict) -> str:
+    encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"header.{encoded}.signature"
+
+
+def assert_claims_rejected(claims: dict) -> None:
+    try:
+        decoded = module.decoded_jwt_payload(jwt(claims))
+        module.exact_realm_role(decoded, "DAST_READONLY")
+        module.required_audience(decoded)
+    except module.GuardrailError:
+        return
+    raise AssertionError("unsafe token claims were accepted")
+
+
+def base64url(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+
+def read_tlv(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    tag = data[offset]
+    offset += 1
+    length = data[offset]
+    offset += 1
+    if length & 0x80:
+        size = length & 0x7F
+        length = int.from_bytes(data[offset:offset + size], "big")
+        offset += size
+    return tag, data[offset:offset + length], offset + length
+
+
+def rsa_jwk(public_key_der: bytes, key_id: str) -> dict:
+    _, spki, _ = read_tlv(public_key_der, 0)
+    _, _, offset = read_tlv(spki, 0)
+    _, bit_string, _ = read_tlv(spki, offset)
+    _, rsa_key, _ = read_tlv(bit_string[1:], 0)
+    _, modulus, offset = read_tlv(rsa_key, 0)
+    _, exponent, _ = read_tlv(rsa_key, offset)
+    return {"kty": "RSA", "kid": key_id, "use": "sig", "alg": "RS256", "n": base64url(modulus.lstrip(b"\0")), "e": base64url(exponent.lstrip(b"\0"))}
+
+
+def signed_jwt(claims: dict, *, header: dict | None = None, tamper: bool = False) -> tuple[str, dict]:
+    actual_header = {"alg": "RS256", "kid": "offline-test-key"} if header is None else header
+    signing_input = f"{base64url(json.dumps(actual_header, separators=(',', ':')).encode())}.{base64url(json.dumps(claims, separators=(',', ':')).encode())}"
+    with tempfile.TemporaryDirectory() as directory:
+        private_key = Path(directory) / "private.pem"
+        public_key = Path(directory) / "public.der"
+        signature = Path(directory) / "signature.bin"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(private_key)], check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-in", str(private_key), "-pubout", "-outform", "DER", "-out", str(public_key)], check=True, capture_output=True)
+        subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(private_key), "-out", str(signature)], input=signing_input.encode(), check=True, capture_output=True)
+        jwt_signature = signature.read_bytes()
+        if tamper:
+            jwt_signature = b"\0" + jwt_signature[1:]
+        return f"{signing_input}.{base64url(jwt_signature)}", {"keys": [rsa_jwk(public_key.read_bytes(), "offline-test-key")]}
+
+
+def assert_issuer_token_rejected(token: str, jwks: dict, issuer: str, now: int) -> None:
+    try:
+        issuer_validator.validate_access_token(token, jwks, issuer, now=now)
+    except issuer_validator.IssuerValidationError:
+        return
+    raise AssertionError("unsafe issuer-validation token was accepted")
+
+
+compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+services = compose["services"]
+keycloak_networks = {
+    "dast-keycloak-app-proxy": "keycloak-proxy",
+    "dast-keycloak-bootstrap": "keycloak-bootstrap",
+    "dast-contract-collector-keycloak": "dast-contract-collector",
+    "dast-api-gateway-preflight-keycloak": "dast-api-gateway-preflight",
+    "dast-active-token-keycloak": "dast-active-token-runner",
+}
+for network, helper in keycloak_networks.items():
+    attached = {name for name, service in services.items() if network in service.get("networks", [])}
+    assert attached == {"keycloak", helper}, (network, attached)
+assert "dast" not in services["keycloak"]["networks"]
+for service in ("zap-active", "dast-active-monitor"):
+    assert not set(services[service]["networks"]) & set(keycloak_networks)
+for service in ("clients-service", "products-service", "payments-service", "news-service"):
+    assert not set(services[service]["networks"]) & set(keycloak_networks)
+assert "ports" not in services["keycloak"]
+assert services["keycloak-proxy"]["networks"]["dast"]["aliases"] == ["keycloak"]
+assert services["keycloak"]["networks"]["dast-keycloak-app-proxy"]["aliases"] == ["keycloak-upstream"]
+relay = services["keycloak-proxy"]
+assert relay["image"] == "nginxinc/nginx-unprivileged@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0"
+assert "user" not in relay  # The pinned image defines its non-root uid/gid 101 user.
+assert relay["read_only"] is True
+assert relay["security_opt"] == ["no-new-privileges:true"]
+assert relay["cap_drop"] == ["ALL"]
+assert relay["tmpfs"] == ["/tmp:mode=1777,uid=101,gid=101"]
+assert "ports" not in relay
+assert relay["healthcheck"]["test"] == ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8181/realms/master"]
+issuer_validation_network = "dast-keycloak-issuer-validation"
+assert {
+    name for name, service in services.items() if issuer_validation_network in service.get("networks", [])
+} == {"keycloak-proxy", "dast-keycloak-issuer-validation"}
+assert issuer_validation_network not in services["keycloak"]["networks"]
+issuer_validator_service = services["dast-keycloak-issuer-validation"]
+assert issuer_validator_service["image"] == "conecta-dast-keycloak-jwt-validator:python3.13.15-openssl3.5.7-r0"
+assert issuer_validator_service["pull_policy"] == "build"
+assert issuer_validator_service["build"] == {"context": "./api", "dockerfile": "Dockerfile.jwt-validator"}
+assert issuer_validator_service["user"] == "1000:1000"
+assert issuer_validator_service["read_only"] is True
+assert issuer_validator_service["tmpfs"] == ["/tmp"]
+assert issuer_validator_service["security_opt"] == ["no-new-privileges:true"]
+assert issuer_validator_service["cap_drop"] == ["ALL"]
+assert services["keycloak"]["environment"]["KC_HOSTNAME"] == "http://keycloak:8181"
+assert services["keycloak"]["environment"]["KC_HOSTNAME_STRICT"] == "true"
+assert "KC_PROXY_HEADERS" not in services["keycloak"]["environment"]
+canonical_realm_url = "http://keycloak:8181/realms/${KEYCLOAK_REALM:?Set KEYCLOAK_REALM after creating the local test realm}"
+service_environment = compose["x-service-environment"]
+assert service_environment["KEYCLOAK_ISSUER_URI"] == canonical_realm_url
+assert service_environment["KEYCLOAK_JWK_SET_URI"] == f"{canonical_realm_url}/protocol/openid-connect/certs"
+assert service_environment["KEYCLOAK_TOKEN_URI"] == f"{canonical_realm_url}/protocol/openid-connect/token"
+assert services["api-gateway"]["environment"]["KEYCLOAK_EXTERNAL_URI"] == canonical_realm_url
+assert services["api-gateway"]["environment"]["KEYCLOAK_INTERNAL_URI"] == canonical_realm_url
+proxy_conf = (ROOT / "keycloak" / "proxy.conf").read_text(encoding="utf-8")
+assert "proxy_set_header Host keycloak:8181;" in proxy_conf
+assert "X-Forwarded-" not in proxy_conf
+
+issuer = "http://keycloak:8181/realms/conecta-seguros-dast-test"
+issuer_validator.validate_discovery({
+    "issuer": issuer,
+    "authorization_endpoint": f"{issuer}/protocol/openid-connect/auth",
+    "token_endpoint": f"{issuer}/protocol/openid-connect/token",
+    "jwks_uri": f"{issuer}/protocol/openid-connect/certs",
+}, issuer)
+try:
+    issuer_validator.validate_discovery({"issuer": issuer, "token_endpoint": "http://keycloak/realms/test/protocol/openid-connect/token"}, issuer)
+except issuer_validator.IssuerValidationError:
+    pass
+else:
+    raise AssertionError("non-canonical discovery was accepted")
+
+now = int(time.time())
+valid_issuer_claims = {"iss": issuer, "aud": ["account", "clients-service"], "exp": now + 300, "nbf": now - 1, "iat": now - 1}
+valid_token, valid_jwks = signed_jwt(valid_issuer_claims)
+issuer_validator.validate_access_token(valid_token, valid_jwks, issuer, now=now)
+invalid_signature, _ = signed_jwt(valid_issuer_claims, tamper=True)
+assert_issuer_token_rejected(invalid_signature, valid_jwks, issuer, now)
+none_token, _ = signed_jwt(valid_issuer_claims, header={"alg": "none", "kid": "offline-test-key"})
+assert_issuer_token_rejected(none_token, valid_jwks, issuer, now)
+hs256_token, _ = signed_jwt(valid_issuer_claims, header={"alg": "HS256", "kid": "offline-test-key"})
+assert_issuer_token_rejected(hs256_token, valid_jwks, issuer, now)
+unknown_kid_token, _ = signed_jwt(valid_issuer_claims, header={"alg": "RS256", "kid": "unknown-key"})
+assert_issuer_token_rejected(unknown_kid_token, valid_jwks, issuer, now)
+duplicate_kid_jwks = {"keys": [valid_jwks["keys"][0], valid_jwks["keys"][0]]}
+assert_issuer_token_rejected(valid_token, duplicate_kid_jwks, issuer, now)
+for invalid_claims in (
+    {**valid_issuer_claims, "aud": ["account"]},
+    {**valid_issuer_claims, "iss": f"{issuer}-other"},
+    {**valid_issuer_claims, "exp": now - issuer_validator.CLOCK_SKEW_SECONDS - 1},
+    {**valid_issuer_claims, "nbf": now + issuer_validator.CLOCK_SKEW_SECONDS + 1},
+    {**valid_issuer_claims, "iat": now + issuer_validator.CLOCK_SKEW_SECONDS + 1},
+    {**valid_issuer_claims, "nbf": now + issuer_validator.CLOCK_SKEW_SECONDS + 0.9},
+    {**valid_issuer_claims, "iat": now + issuer_validator.CLOCK_SKEW_SECONDS + 0.9},
+):
+    candidate, candidate_jwks = signed_jwt(invalid_claims)
+    assert_issuer_token_rejected(candidate, candidate_jwks, issuer, now)
+fractional_boundary_claims = {
+    **valid_issuer_claims,
+    "exp": now - issuer_validator.CLOCK_SKEW_SECONDS + 0.1,
+    "nbf": now + issuer_validator.CLOCK_SKEW_SECONDS,
+    "iat": now + issuer_validator.CLOCK_SKEW_SECONDS,
+}
+fractional_boundary_token, fractional_boundary_jwks = signed_jwt(fractional_boundary_claims)
+issuer_validator.validate_access_token(fractional_boundary_token, fractional_boundary_jwks, issuer, now=now)
+for invalid_numeric_value in (Decimal("NaN"), Decimal("Infinity"), float("inf"), "123"):
+    try:
+        issuer_validator.numeric_claim({"exp": invalid_numeric_value}, "exp")
+    except issuer_validator.IssuerValidationError:
+        pass
+    else:
+        raise AssertionError("non-finite or imprecise NumericDate was accepted")
+
+accepted_claims = {"aud": ["account", "clients-service"], "realm_access": {"roles": ["DAST_READONLY"]}}
+decoded_claims = module.decoded_jwt_payload(jwt(accepted_claims))
+module.exact_realm_role(decoded_claims, "DAST_READONLY")
+module.required_audience(decoded_claims)
+for claims in (
+    {"realm_access": {"roles": ["DAST_READONLY"]}},
+    {"aud": "other-service", "realm_access": {"roles": ["DAST_READONLY"]}},
+    {"aud": ["clients-service", 1], "realm_access": {"roles": ["DAST_READONLY"]}},
+    {"aud": "clients-service", "realm_access": {"roles": ["DAST_READONLY", "EXTRA"]}},
+):
+    assert_claims_rejected(claims)
+
+
+safe = contract()
+module.validate_contract(safe, {"eligible_contract_sha256": hashlib.sha256(safe).hexdigest(), "eligible_operations": 40})
+assert_rejected(contract("post"), {"eligible_contract_sha256": hashlib.sha256(contract("post")).hexdigest(), "eligible_operations": 40})
+assert_rejected(contract(count=39), {"eligible_contract_sha256": hashlib.sha256(contract(count=39)).hexdigest(), "eligible_operations": 39})
+assert_rejected(safe, {"eligible_contract_sha256": "0" * 64, "eligible_operations": 40})
+out_of_scope = contract().replace(b'"/api/v1/clients/municipios"', b'"/api/v1/payments/municipios"')
+assert_rejected(out_of_scope, {"eligible_contract_sha256": hashlib.sha256(out_of_scope).hexdigest(), "eligible_operations": 40})
+
+module.PLAN_PATH = ROOT / "zap" / "active-api-scan.template.yaml"
+plan_hash, scope_hash = module.validated_plan()
+assert len(plan_hash) == len(scope_hash) == 64
+approved_plan = module.PLAN_PATH.read_text(encoding="utf-8")
+for needle, replacement in (
+    ("api-gateway:8080", "other-target:8080"),  # target/context family
+    ("conecta-dast-active-gateway", "other-context"),
+    ("- id: 6", "- id: 7"),  # rule family
+    ("threadPerHost: 1", "threadPerHost: 2"),  # thread/delay/strength family
+    ("delayInMs: 1000", "delayInMs: 1"),
+    ("defaultStrength: Low", "defaultStrength: High"),
+    ("enabled: false\n        allRequests", "enabled: true\n        allRequests"),  # header vector
+    ("cookieData:\n        enabled: false", "cookieData:\n        enabled: true"),
+    ("postData:\n        enabled: false", "postData:\n        enabled: true"),  # body/post family
+    ("multiPartFormData: false", "multiPartFormData: true"),
+    ("xml: false", "xml: true"),
+    ("json:\n          enabled: false", "json:\n          enabled: true"),
+    ("scripts: false", "scripts: true"),
+    ("addQueryParam: false", "addQueryParam: true"),
+):
+    assert_plan_rejected(approved_plan.replace(needle, replacement, 1))
+
+unsafe_output = """Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature
+{"password":"correct-horse-battery-staple","access_token":"secret-token"}
+X-Api-Key: api-key-value
+Cookie: session=value
+Set-Cookie: refresh=value
+https://example.test/?secret=secret-value&secret_key=another-secret
+customer@example.test CC 1020304050 phone +57 300 123 4567
+<requestbody>private response body</requestbody>
+"""
+sanitized = sanitizer.sanitize(unsafe_output)
+for forbidden in ("Bearer ey", "correct-horse", "secret-token", "api-key-value", "session=value", "refresh=value", "secret-value", "another-secret", "customer@example.test", "1020304050", "300 123 4567", "private response"):
+    assert forbidden not in sanitized, forbidden
+
+with tempfile.TemporaryDirectory() as directory:
+    temporary_root = Path(directory)
+    module.CONTRACT_DIRECTORY = temporary_root
+    source = temporary_root / "clients.openapi.json"
+    source.write_bytes(b'{"openapi":"3.1.0"}\n')
+    source_hash = __import__("hashlib").sha256(source.read_bytes()).hexdigest()
+    assert module.verified_source_hashes({"services": {"clients": {"sha256": source_hash}}}) == {"clients": source_hash}
+    source.write_bytes(b"changed")
+    try:
+        module.verified_source_hashes({"services": {"clients": {"sha256": source_hash}}})
+    except module.GuardrailError:
+        pass
+    else:
+        raise AssertionError("changed source contract was accepted")
+
+    output = temporary_root / "active-api-execution.log"
+    output.write_text(unsafe_output, encoding="utf-8")
+    original_argv = sanitizer.sys.argv
+    sanitizer.sys.argv = ["sanitize-active-output.py", str(output)]
+    try:
+        assert sanitizer.main() == 0
+    finally:
+        sanitizer.sys.argv = original_argv
+    assert "customer@example.test" not in output.read_text(encoding="utf-8")
+
+    oversized = temporary_root / "oversized.log"
+    oversized.write_bytes(b"x" * (sanitizer.MAX_OUTPUT_BYTES + 1))
+    try:
+        sanitizer.sanitize_file(oversized)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("oversized output was accepted")
+
+    atomic = temporary_root / "atomic.log"
+    atomic.write_text("secret=original", encoding="utf-8")
+    original_replace = sanitizer.os.replace
+    sanitizer.os.replace = lambda source, destination: (_ for _ in ()).throw(OSError("simulated rename failure"))
+    try:
+        try:
+            sanitizer.sanitize_file(atomic)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("rename failure was accepted")
+    finally:
+        sanitizer.os.replace = original_replace
+    assert atomic.read_text(encoding="utf-8") == "secret=original"
+    assert not list(temporary_root.glob(".atomic.log.*.tmp"))
+print("active DAST guardrails: OK")

@@ -1,0 +1,6 @@
+FROM python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+
+# Alpine 3.24 package version. apk fails closed if this exact OpenSSL release is unavailable.
+RUN apk add --no-cache openssl=3.5.7-r0
+
+USER 1000:1000

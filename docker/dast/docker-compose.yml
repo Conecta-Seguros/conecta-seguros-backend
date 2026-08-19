@@ -135,11 +135,21 @@ services:
       KC_HTTP_PORT: "8181"
       KC_HTTP_ENABLED: "true"
       KC_HEALTH_ENABLED: "true"
-      KC_HOSTNAME_STRICT: "false"
+      # Keycloak 26 hostname:v2: make every public issuer and OIDC endpoint deterministic.
+      KC_HOSTNAME: http://keycloak:8181
+      KC_HOSTNAME_STRICT: "true"
     depends_on:
       keycloak-db:
         condition: service_healthy
-    networks: [dast, keycloak-db-network]
+    # Each DAST helper has its own Keycloak-only internal network. No scanner or service joins them.
+    networks:
+      dast-keycloak-app-proxy:
+        aliases: [keycloak-upstream]
+      dast-keycloak-bootstrap: {}
+      dast-contract-collector-keycloak: {}
+      dast-api-gateway-preflight-keycloak: {}
+      dast-active-token-keycloak: {}
+      keycloak-db-network: {}
     healthcheck:
       test: ["CMD-SHELL", "bash -c \"{ printf 'HEAD /health/ready HTTP/1.0\\r\\n\\r\\n' >&0; grep 'HTTP/1.0 200'; } 0<>/dev/tcp/localhost/9000\""]
       interval: 5s
@@ -172,7 +182,65 @@ services:
         condition: service_healthy
     volumes:
       - ./keycloak/bootstrap.sh:/opt/keycloak/dast/bootstrap.sh:ro
-    networks: [dast]
+    networks: [dast-keycloak-bootstrap]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  keycloak-proxy:
+    # Application traffic reaches Keycloak through this internal relay; services never join a Keycloak network.
+    # This image runs Nginx as uid/gid 101 and uses /tmp for its PID and temporary paths.
+    # Pin by digest so the relay remains reproducible.
+    image: nginxinc/nginx-unprivileged@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    volumes:
+      - ./keycloak/proxy.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      dast:
+        aliases: [keycloak]
+      dast-keycloak-app-proxy: {}
+      dast-keycloak-issuer-validation:
+        aliases: [keycloak]
+    healthcheck:
+      # The relay listens on IPv4; avoid localhost resolving to an unbound IPv6 address.
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8181/realms/master"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,uid=101,gid=101
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: unless-stopped
+
+  dast-keycloak-issuer-validation:
+    # This non-scanner proof checks the canonical issuer through an isolated relay-only network.
+    # The Dockerfile pins the Python base digest and OpenSSL package required for RS256 verification.
+    image: conecta-dast-keycloak-jwt-validator:python3.13.15-openssl3.5.7-r0
+    pull_policy: build
+    build:
+      context: ./api
+      dockerfile: Dockerfile.jwt-validator
+    profiles: [dast-keycloak-issuer-validation]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/validate-keycloak-issuer.py"]
+    environment:
+      DAST_ISSUER_VALIDATION_CONSENT: ${DAST_ISSUER_VALIDATION_CONSENT:-}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:?Set KEYCLOAK_REALM in docker/dast/.env}
+      DAST_API_CLIENT_ID: ${DAST_API_CLIENT_ID:?Set DAST_API_CLIENT_ID in docker/dast/.env}
+      DAST_API_CLIENT_SECRET: ${DAST_API_CLIENT_SECRET:?Set DAST_API_CLIENT_SECRET in docker/dast/.env}
+      DAST_API_USERNAME: ${DAST_API_USERNAME:?Set DAST_API_USERNAME in docker/dast/.env}
+      DAST_API_PASSWORD: ${DAST_API_PASSWORD:?Set DAST_API_PASSWORD in docker/dast/.env}
+    depends_on:
+      keycloak-proxy: {condition: service_healthy}
+    volumes:
+      - ./api:/dast/api:ro
+    networks: [dast-keycloak-issuer-validation]
     read_only: true
     tmpfs: [/tmp]
     security_opt: [no-new-privileges:true]
@@ -209,7 +277,8 @@ services:
       redis: {condition: service_healthy}
       discovery-server: {condition: service_healthy}
       keycloak-bootstrap: {condition: service_completed_successfully}
-    networks: [dast, clients-db-network]
+      keycloak-proxy: {condition: service_healthy}
+    networks: [dast, dast-contract-collector, clients-db-network]
     healthcheck: &application-healthcheck
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8032/actuator/health/liveness"]
       interval: 15s
@@ -232,7 +301,8 @@ services:
       redis: {condition: service_healthy}
       discovery-server: {condition: service_healthy}
       keycloak-bootstrap: {condition: service_completed_successfully}
-    networks: [dast, products-db-network]
+      keycloak-proxy: {condition: service_healthy}
+    networks: [dast, dast-contract-collector, products-db-network]
     healthcheck:
       <<: *application-healthcheck
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8033/actuator/health/liveness"]
@@ -251,7 +321,8 @@ services:
       redis: {condition: service_healthy}
       discovery-server: {condition: service_healthy}
       keycloak-bootstrap: {condition: service_completed_successfully}
-    networks: [dast, payments-db-network]
+      keycloak-proxy: {condition: service_healthy}
+    networks: [dast, dast-contract-collector, payments-db-network]
     healthcheck:
       <<: *application-healthcheck
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8035/actuator/health/liveness"]
@@ -271,7 +342,8 @@ services:
       redis: {condition: service_healthy}
       discovery-server: {condition: service_healthy}
       keycloak-bootstrap: {condition: service_completed_successfully}
-    networks: [dast, news-db-network]
+      keycloak-proxy: {condition: service_healthy}
+    networks: [dast, dast-contract-collector, news-db-network]
     healthcheck:
       <<: *application-healthcheck
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8034/actuator/health/liveness"]
@@ -301,9 +373,10 @@ services:
       products-service: {condition: service_healthy}
       payments-service: {condition: service_healthy}
       news-service: {condition: service_healthy}
+      keycloak-proxy: {condition: service_healthy}
     ports:
       - "127.0.0.1:${DAST_GATEWAY_PORT:-18080}:8080"
-    networks: [dast, dast-ingress]
+    networks: [dast, dast-ingress, dast-api-gateway-preflight, dast-scanner]
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8080/actuator/health/liveness"]
       interval: 15s
@@ -325,13 +398,162 @@ services:
     volumes:
       - ./zap:/zap/wrk:ro
       - ./reports:/zap/reports
-    networks: [dast]
+    networks: [dast-scanner]
     read_only: true
     tmpfs:
       - /tmp:mode=1777,uid=0,gid=0
       - /home/zap/.ZAP:mode=0700,uid=1000,gid=1000
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
+
+  dast-contract-collector:
+    # This isolated, non-scanner collector can reach only Keycloak and service OpenAPI endpoints.
+    # It never joins the gateway/scanner network and never invokes the gateway.
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-contract-collector]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/prepare-readonly-contract.py"]
+    environment:
+      DAST_API_READONLY_CONSENT: ${DAST_API_READONLY_CONSENT:-}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:?Set KEYCLOAK_REALM in docker/dast/.env}
+      DAST_API_CLIENT_ID: ${DAST_API_CLIENT_ID:?Set DAST_API_CLIENT_ID in docker/dast/.env}
+      DAST_API_CLIENT_SECRET: ${DAST_API_CLIENT_SECRET:?Set DAST_API_CLIENT_SECRET in docker/dast/.env}
+      DAST_API_USERNAME: ${DAST_API_USERNAME:?Set DAST_API_USERNAME in docker/dast/.env}
+      DAST_API_PASSWORD: ${DAST_API_PASSWORD:?Set DAST_API_PASSWORD in docker/dast/.env}
+      DAST_API_REALM_ROLE: ${DAST_API_REALM_ROLE:?Set DAST_API_REALM_ROLE in docker/dast/.env}
+    depends_on:
+      keycloak: {condition: service_healthy}
+      clients-service: {condition: service_healthy}
+      products-service: {condition: service_healthy}
+      payments-service: {condition: service_healthy}
+      news-service: {condition: service_healthy}
+    volumes:
+      - ./api:/dast/api:ro
+      - ./reports:/dast/reports
+    networks: [dast-contract-collector, dast-contract-collector-keycloak]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-api-gateway-preflight:
+    # Gateway-only validator: it consumes a previously captured contract and performs one allowlisted GET.
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-api-gateway-preflight]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/validate-gateway-contract.py"]
+    environment:
+      DAST_API_READONLY_CONSENT: ${DAST_API_READONLY_CONSENT:-}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:?Set KEYCLOAK_REALM in docker/dast/.env}
+      DAST_API_CLIENT_ID: ${DAST_API_CLIENT_ID:?Set DAST_API_CLIENT_ID in docker/dast/.env}
+      DAST_API_CLIENT_SECRET: ${DAST_API_CLIENT_SECRET:?Set DAST_API_CLIENT_SECRET in docker/dast/.env}
+      DAST_API_USERNAME: ${DAST_API_USERNAME:?Set DAST_API_USERNAME in docker/dast/.env}
+      DAST_API_PASSWORD: ${DAST_API_PASSWORD:?Set DAST_API_PASSWORD in docker/dast/.env}
+      DAST_API_REALM_ROLE: ${DAST_API_REALM_ROLE:?Set DAST_API_REALM_ROLE in docker/dast/.env}
+    depends_on:
+      api-gateway: {condition: service_healthy}
+    volumes:
+      - ./api:/dast/api:ro
+      - ./reports:/dast/reports:ro
+    networks: [dast-api-gateway-preflight, dast-api-gateway-preflight-keycloak]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-active-token-runner:
+    # This isolated runner is the sole active-scan component with a Keycloak route.
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-active-token]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/prepare-active-token.py"]
+    environment:
+      DAST_ACTIVE_CONSENT: ${DAST_ACTIVE_CONSENT:-}
+      DAST_ACTIVE_RUN_ID: ${DAST_ACTIVE_RUN_ID:-}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:?Set KEYCLOAK_REALM in docker/dast/.env}
+      DAST_API_CLIENT_ID: ${DAST_API_CLIENT_ID:?Set DAST_API_CLIENT_ID in docker/dast/.env}
+      DAST_API_CLIENT_SECRET: ${DAST_API_CLIENT_SECRET:?Set DAST_API_CLIENT_SECRET in docker/dast/.env}
+      DAST_API_USERNAME: ${DAST_API_USERNAME:?Set DAST_API_USERNAME in docker/dast/.env}
+      DAST_API_PASSWORD: ${DAST_API_PASSWORD:?Set DAST_API_PASSWORD in docker/dast/.env}
+      DAST_API_REALM_ROLE: ${DAST_API_REALM_ROLE:?Set DAST_API_REALM_ROLE in docker/dast/.env}
+    depends_on:
+      keycloak: {condition: service_healthy}
+    volumes:
+      - ./api:/dast/api:ro
+      - ./reports:/dast/reports
+      - ./zap/active-api-scan.template.yaml:/dast/zap/active-api-scan.template.yaml:ro
+      - dast-active-token:/dast/token
+    networks: [dast-active-token-keycloak, dast-active-token-bridge]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  zap-active:
+    # ZAP can reach only the gateway and the RAM-only token bridge, never Keycloak or a service.
+    image: ghcr.io/zaproxy/zaproxy@sha256:781a2bdaea47324e7bab583e2263f21d257b0aee61ed51521a5be45f5f5081ef
+    profiles: [dast-active-api]
+    user: "1000:1000"
+    entrypoint: ["/zap/wrk/run-active-api.sh"]
+    environment:
+      DAST_ACTIVE_CONSENT: ${DAST_ACTIVE_CONSENT:-}
+      DAST_ACTIVE_RUN_ID: ${DAST_ACTIVE_RUN_ID:-}
+    depends_on:
+      api-gateway: {condition: service_healthy}
+    volumes:
+      - ./zap:/zap/wrk:ro
+      - ./reports/api-contracts:/zap/contracts:ro
+      - ./reports:/zap/reports
+      - dast-active-token:/dast/token
+      - dast-active-control:/dast/control:ro
+    networks: [dast-scanner, dast-active-token-bridge]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,uid=0,gid=0
+      - /home/zap/.ZAP:mode=0700,uid=1000,gid=1000
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-active-monitor:
+    # The monitor has no gateway, Keycloak, service, database, or host network route.
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-active-api]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/monitor-active-scan.py"]
+    environment:
+      DAST_ACTIVE_CONSENT: ${DAST_ACTIVE_CONSENT:-}
+      DAST_ACTIVE_RUN_ID: ${DAST_ACTIVE_RUN_ID:-}
+    depends_on:
+      zap-active: {condition: service_started}
+    volumes:
+      - ./api:/dast/api:ro
+      - dast-active-control:/dast/control
+    networks: [dast-active-token-bridge]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-active-report-sanitizer:
+    # Runs only after ZAP exits; it has no network attachment and never receives credentials.
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-active-api]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/sanitize-active-output.py", "/dast/reports/active-api-report.html", "/dast/reports/active-api-execution.log"]
+    volumes:
+      - ./api:/dast/api:ro
+      - ./reports:/dast/reports
+    network_mode: none
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
 
 volumes:
   clients-db-data: {name: conecta_dast_clients_db_data}
@@ -340,15 +562,69 @@ volumes:
   news-db-data: {name: conecta_dast_news_db_data}
   keycloak-db-data: {name: conecta_dast_keycloak_db_data}
   redis-data: {name: conecta_dast_redis_data}
+  dast-active-token:
+    name: conecta_dast_active_token
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=1000,gid=1000,mode=0700,size=1m
+  dast-active-control:
+    name: conecta_dast_active_control
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=1000,gid=1000,mode=0700,size=1m
 
 networks:
   dast:
     name: conecta_dast_network
     driver: bridge
     internal: true
+  dast-keycloak-bootstrap:
+    name: conecta_dast_keycloak_bootstrap_network
+    driver: bridge
+    internal: true
+  dast-keycloak-app-proxy:
+    name: conecta_dast_keycloak_app_proxy_network
+    driver: bridge
+    internal: true
+  dast-keycloak-issuer-validation:
+    name: conecta_dast_keycloak_issuer_validation_network
+    driver: bridge
+    internal: true
   dast-ingress:
     name: conecta_dast_ingress_network
     driver: bridge
+  dast-contract-collector:
+    name: conecta_dast_contract_collector_network
+    driver: bridge
+    internal: true
+  dast-contract-collector-keycloak:
+    name: conecta_dast_contract_collector_keycloak_network
+    driver: bridge
+    internal: true
+  dast-api-gateway-preflight:
+    name: conecta_dast_api_gateway_preflight_network
+    driver: bridge
+    internal: true
+  dast-api-gateway-preflight-keycloak:
+    name: conecta_dast_api_gateway_preflight_keycloak_network
+    driver: bridge
+    internal: true
+  dast-scanner:
+    name: conecta_dast_scanner_network
+    driver: bridge
+    internal: true
+  dast-active-token-keycloak:
+    name: conecta_dast_active_token_keycloak_network
+    driver: bridge
+    internal: true
+  dast-active-token-bridge:
+    name: conecta_dast_active_token_bridge_network
+    driver: bridge
+    internal: true
   clients-db-network:
     name: conecta_dast_clients_db_network
     driver: bridge

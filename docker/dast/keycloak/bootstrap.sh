@@ -52,6 +52,15 @@ validate_management_token() {
   fi
 }
 
+validate_dast_role() {
+  case "$DAST_API_REALM_ROLE" in
+    *[!A-Za-z0-9._:-]*|"")
+      printf '%s\n' "DAST_API_REALM_ROLE must use only letters, numbers, '.', '_', ':', or '-'." >&2
+      exit 1
+      ;;
+  esac
+}
+
 kcadm() {
   "$KCADM" "$@" --config "$KCADM_CONFIG"
 }
@@ -73,6 +82,7 @@ done
 
 validate_dast_realm
 validate_management_token
+validate_dast_role
 
 attempt=1
 until keycloak_is_ready >/dev/null 2>&1
@@ -153,6 +163,30 @@ ensure_client products-service-internal "$CLIENTS_SERVICE_INTERNAL_CLIENT_SECRET
 ensure_client "$DAST_API_CLIENT_ID" "$DAST_API_CLIENT_SECRET" \
   "standardFlowEnabled=false directAccessGrantsEnabled=true serviceAccountsEnabled=false"
 
+ensure_audience_mapper() {
+  client_id=$1
+  audience=$2
+  mapper_name="dast-audience-$audience"
+  client_id_value=$(client_uuid "$client_id")
+  mapper_details=$(kcadm get "clients/$client_id_value/protocol-mappers/models" -r "$KEYCLOAK_REALM")
+  normalized_mapper_details=$(printf '%s' "$mapper_details" | tr -d '[:space:]')
+  case "$normalized_mapper_details" in
+    *"\"name\":\"$mapper_name\""*) return 0 ;;
+  esac
+
+  kcadm create "clients/$client_id_value/protocol-mappers/models" -r "$KEYCLOAK_REALM" \
+    -s "name=$mapper_name" \
+    -s protocol=openid-connect \
+    -s protocolMapper=oidc-audience-mapper \
+    -s "config.\"included.client.audience\"=$audience" \
+    -s "config.\"access.token.claim\"=true" \
+    -s "config.\"id.token.claim\"=false" >/dev/null
+}
+
+# clients-service validates the audience before serving the approved gateway probe and its OpenAPI.
+# Do not add audiences for excluded services: audience is part of this synthetic account's scope.
+ensure_audience_mapper "$DAST_API_CLIENT_ID" clients-service
+
 if ! kcadm get "roles/$DAST_API_REALM_ROLE" -r "$KEYCLOAK_REALM" >/dev/null 2>&1; then
   kcadm create roles -r "$KEYCLOAK_REALM" -s "name=$DAST_API_REALM_ROLE" >/dev/null
 fi
@@ -164,12 +198,40 @@ if [ -z "$user_id" ]; then
   user_id=$(kcadm create users -r "$KEYCLOAK_REALM" \
     -s "username=$DAST_API_USERNAME" \
     -s enabled=true \
-    -s emailVerified=false \
+    -s "email=dast-api-readonly@dast.invalid" \
+    -s "firstName=DAST" \
+    -s "lastName=Read Only" \
+    -s emailVerified=true \
     -i)
   kcadm set-password -r "$KEYCLOAK_REALM" --userid "$user_id" \
     --new-password "$DAST_API_PASSWORD" --temporary=false
-  kcadm add-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME" \
-    --rolename "$DAST_API_REALM_ROLE"
+fi
+
+# Keycloak's default user profile requires these fields for direct grants. Keep the identity
+# synthetic and stable, and repair pre-existing users created by earlier bootstrap versions.
+kcadm update "users/$user_id" -r "$KEYCLOAK_REALM" \
+  -s enabled=true \
+  -s "email=dast-api-readonly@dast.invalid" \
+  -s "firstName=DAST" \
+  -s "lastName=Read Only" \
+  -s emailVerified=true \
+  -s requiredActions=[] >/dev/null
+# Reconcile role mappings instead of merely adding the approved role. Direct mappings inherited
+# from an older run are revoked; then effective mappings must be exactly the configured role.
+kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME" \
+  | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._:-]*\)".*/\1/p' \
+  | while IFS= read -r assigned_role; do
+      [ -n "$assigned_role" ] || continue
+      kcadm remove-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME" --rolename "$assigned_role" >/dev/null
+    done
+kcadm add-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME" \
+  --rolename "$DAST_API_REALM_ROLE" >/dev/null
+
+effective_roles=$(kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME" --effective \
+  | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._:-]*\)".*/\1/p')
+if [ "$effective_roles" != "$DAST_API_REALM_ROLE" ]; then
+  printf '%s\n' "DAST user effective realm roles are not exactly DAST_API_REALM_ROLE; bootstrap is blocked." >&2
+  exit 1
 fi
 
 printf '%s\n' "Local Keycloak bootstrap completed. No application authentication was verified."

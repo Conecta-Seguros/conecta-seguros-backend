@@ -7,7 +7,8 @@ It does not use K3s or any production resource.
 Each business service and its PostgreSQL server share a dedicated internal data network. Database
 servers do not join the shared application network, so another service cannot resolve or reach
 them. The services still share the application network for required gateway, Eureka, Keycloak, and
-Redis communication. Keycloak has an equivalent dedicated database network.
+Redis communication. Keycloak has an equivalent dedicated database network. Business services reach
+it only through an internal relay on the application network; they do not join any Keycloak network.
 
 ## Phase 0: prepare local secrets and synthetic identity data
 
@@ -55,6 +56,50 @@ The gateway is then available only at `http://127.0.0.1:18080` unless `DAST_GATE
 Wait for all health checks before proceeding. The topology intentionally uses empty DAST databases;
 do not load production data. Flyway clean remains disabled by the service production profiles.
 
+### Keycloak canonical issuer proof
+
+Keycloak 26 uses the explicit hostname:v2 value `http://keycloak:8181` with strict hostname
+resolution. The internal relay preserves that exact `Host` header, including port. It does not send
+or enable proxy headers, so Keycloak does not trust caller-controlled forwarded headers. This keeps
+the issuer, discovery URLs, JWK set URL, and token endpoint consistent with the service settings.
+
+The relay uses the pinned `nginxinc/nginx-unprivileged` image, whose configured runtime identity is
+UID/GID `101`. Its PID and temporary Nginx paths are under a UID/GID-101-owned `/tmp` tmpfs, so it
+does not need an entrypoint `chown`. The relay remains non-root with a read-only root filesystem,
+`cap_drop: [ALL]`, and `no-new-privileges`; it has no host port and remains limited to its existing
+internal application, upstream, and issuer-validation networks. Do not replace this with the
+standard Nginx image, run it as root, or add `CAP_CHOWN`.
+
+After separately authorizing this local, non-scanner runtime proof, run:
+
+```bash
+docker compose --env-file docker/dast/.env -f docker/dast/docker-compose.yml \
+  build dast-keycloak-issuer-validation
+
+DAST_ISSUER_VALIDATION_CONSENT=I_HAVE_FRESH_KEYCLOAK_ISSUER_VALIDATION_AUTHORIZATION \
+  docker compose --env-file docker/dast/.env -f docker/dast/docker-compose.yml \
+  --profile dast-keycloak-issuer-validation run --rm dast-keycloak-issuer-validation
+```
+
+It verifies discovery `issuer`, authorization, token, and JWK endpoints, then verifies one
+synthetic-account JWT **cryptographically through the relay** against the discovered `jwks_uri`.
+The proof accepts only RS256 and a uniquely selected `kid`, rejects `none`, verifies the signature,
+and requires the canonical issuer, audience `clients-service`, and `exp`/`nbf`/`iat` with an explicit
+60-second clock-skew tolerance. It emits only sanitized verification evidence, never a token or
+decoded claims. It never starts ZAP and is attached only to its relay-validation helper network.
+
+The validator image is built locally as
+`conecta-dast-keycloak-jwt-validator:python3.13.15-openssl3.5.7-r0`. Its Dockerfile pins the
+Python 3.13.15 Alpine base image to
+`sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d` and installs only
+`openssl=3.5.7-r0` (with its version-locked Alpine `libssl3` and `libcrypto3` dependencies). The
+Compose uses `pull_policy: build`, so it rebuilds this local image rather than pulling a mutable
+validator tag. The build fails if that exact package is unavailable; do not replace the signature check with JWT
+payload decoding. The image declares UID/GID `1000:1000`; Compose additionally enforces that user,
+the read-only filesystem, `/tmp` tmpfs, `cap_drop: [ALL]`, and `no-new-privileges`. It contains no
+copied source, credentials, tokens, or other secrets; source remains a read-only bind mount and
+credentials are supplied only from ignored `docker/dast/.env` at runtime.
+
 ### Recreating database volumes after this isolation change
 
 Existing DAST database volumes were initialized with the former shared role and cannot acquire the
@@ -91,7 +136,8 @@ checks must not enable the `zap-baseline` profile.
 
 ## Phase 3: default ZAP baseline (passive)
 
-The only executable ZAP profile is an **unauthenticated passive baseline**. It is not an
+The only executable ZAP profile is an **unauthenticated passive baseline**. Its dedicated internal
+scanner network contains only ZAP and the gateway, so it has no network path to a microservice. It is not an
 authenticated API audit and must not be reported as one: it contains no credentials or Authorization
 headers, and protected API routes can return `401`/redirects. It crawls with one thread, never
 submits forms, limits depth and duration, runs passive rules only, and scopes requests to the
@@ -117,15 +163,109 @@ Review it locally, remove it after the approved retention period, and never comm
 plan contains no credentials or Authorization headers. Keep it unauthenticated and use only
 synthetic data so reports cannot persist tokens or PII.
 
-## Phase 4: API and active testing require separate approval
+## Phase 4: authenticated read-only API contract preparation
 
-`zap/api-scan.disabled.yaml` is a versioned guardrail, not an executable scan. Both its OpenAPI
-import and active-scan jobs are `enabled: false`. No aggregated OpenAPI document was found in the
-gateway build, so this repository makes **no promise of an authenticated API scan**. The plan omits
-`apiUrl` and cannot be enabled until an approved service OpenAPI URL, its gateway reachability, its
-authentication contract, and the selected DAST account's least-privilege role are verified in the
-running local topology. Only then may the security owner separately review scope, test-data reset,
-endpoints, rate limits, and written authorization. Active testing remains disabled by default.
+Contract collection and API preflight are deliberately separate. Neither is ZAP or executes an API
+or active scan. `dast-contract-collector` is explicitly a **non-scanner**: it is attached to one
+dedicated internal collector network with the four service documentation endpoints and a separate
+collector-and-Keycloak-only internal network. It cannot reach the gateway or any scanner network.
+It retrieves the OpenAPI 3.1.0 documents and
+records their hashes, then produces a hashed OpenAPI 3.1.0 eligible gateway contract containing
+only explicit `GET`/`HEAD` allowlisted operations. No OpenAPI 3.1 components are placed beneath a
+3.0 document.
+
+Payments, all policy routes (including renewal and scheduler paths), files, discounts,
+administration, actuator, and Eureka are excluded. The generated gateway server is
+`http://api-gateway:8080`. The collector's service addresses exist only in its isolated source
+allowlist because the gateway has no `/v3/api-docs` aggregation route; no scanner or API preflight
+can access them. Every collector request, including the token request, is separated by at least one
+second. A 4xx fails immediately; a 5xx is recorded, the third consecutive 5xx stops immediately,
+and any earlier 5xx still makes collection fail closed after the remaining source reads.
+
+Run it only when a fresh authorization specifically covers this read-only preflight:
+
+```bash
+DAST_API_READONLY_CONSENT=I_HAVE_FRESH_READONLY_DAST_AUTHORIZATION \
+  docker compose --env-file docker/dast/.env -f docker/dast/docker-compose.yml \
+  --profile dast-contract-collector run --rm dast-contract-collector
+```
+
+Generated documents, hashes, and sanitized evidence are written under
+`docker/dast/reports/api-contracts/` and are ignored by Git. A failed token, missing role, missing
+OpenAPI endpoint, invalid document, or sustained 5xx response is a blocker: do not create a
+replacement token, broaden the role, or enable any scan.
+
+Only after a successful collection, the distinct `dast-api-gateway-preflight` profile reads that
+captured artifact, verifies its hash and GET/HEAD-only structure locally, obtains a token, verifies
+the exact one-role claim, and sends one fixed `GET /api/v1/clients/municipios` through
+`api-gateway:8080`. Its gateway network
+has no direct service-document URL or network path, while its separate Keycloak network contains only
+Keycloak and the preflight helper. The token and probe are
+rate-limited to one request per second; any non-200 probe blocks the workflow.
+
+```bash
+DAST_API_READONLY_CONSENT=I_HAVE_FRESH_READONLY_DAST_AUTHORIZATION \
+  docker compose --env-file docker/dast/.env -f docker/dast/docker-compose.yml \
+  --profile dast-api-gateway-preflight run --rm dast-api-gateway-preflight
+```
+
+## Phase 5: separately consented authenticated active API pass
+
+`zap/api-scan.disabled.yaml` remains the previous disabled general API plan. It is not changed or
+enabled by this pass. `zap/active-api-scan.template.yaml` is a separate, auditable active plan that
+is deliberately inert in version control: its OpenAPI and Active Scan jobs are disabled and its
+bearer-token marker is not a credential. Only `run-active-api.sh` can create the enabled copy in
+container tmpfs after the token runner validates the generated contract hash, the exact count of
+40 operations, and the GET/HEAD-only method set.
+
+The active token runner is separate from ZAP. It alone can contact Keycloak through a dedicated
+runner-and-Keycloak-only internal network, verifies the exact one-role token claim and that `aud`
+includes the configured minimum `clients-service` audience, and places the short-lived token in a
+RAM-only Docker tmpfs volume. ZAP reads
+and deletes that token before starting. ZAP joins only `dast-scanner` (gateway) and the token bridge;
+it has no Keycloak, microservice, database, Eureka, or host-network route. The monitor joins only
+the token bridge and uses ZAP's local API to stop ZAP after three consecutive gateway 5xx responses.
+No token is written to a versioned file, report, or container log; the runner stores ZAP's raw log
+only in container tmpfs. A network-isolated sanitizer then processes the reduced execution log and
+the alert-only `risk-confidence-html` report under ignored `reports/`. The report template avoids
+request/response sections. The sanitizer removes Authorization/Bearer values, JWT-shaped values,
+password/token fields, emails, and plausible document or telephone numbers. This is defense in
+depth, not a claim of perfect redaction for arbitrary report formats: do not change templates or
+retain/export reports without local review.
+
+The runtime policy is intentionally narrow: one thread, one request per second, Low strength,
+eight minutes total, one minute per rule, and three alerts per rule. Its allowlist enables only
+Path Traversal (rule 6) and SQL Injection (rule 40018), and only query/path input vectors. All
+bodies, multipart, XML, JSON, headers, cookies, scripts, added query parameters, fuzzing, SSRF/OAST,
+DoS, RCE, brute-force behavior, and non-GET/HEAD operations remain out of scope. Payments, all
+policies/renewals/schedulers, files, discounts, admin, actuator, and Eureka remain excluded twice:
+by generated contract and by the ZAP context.
+
+The offline sanitizer is defense in depth, not a guarantee for arbitrary ZAP templates. It redacts
+Authorization/Bearer/JWT material, `X-Api-Key`, cookies, token/password/`secret` fields and common
+PII patterns. It processes each report independently only up to **10 MiB** and writes a temporary
+file followed by an atomic rename; an oversized or failed file blocks publication and leaves no
+sanitizer temporary file. This limit is intentionally honest: larger raw output requires local
+security review rather than claiming it was safely redacted.
+
+Run this **only** with fresh explicit consent for this exact active pass; it is distinct from the
+baseline and read-only collector consents, and must not be saved in `.env`:
+
+```bash
+DAST_ACTIVE_CONSENT=I_HAVE_FRESH_ACTIVE_DAST_AUTHORIZATION \
+  docker/dast/run-active-api-scan.sh
+```
+
+The deterministic runner first completes the token/receipt phase, then starts ZAP and its monitor
+without `--abort-on-container-exit`; ZAP's exit status is returned only after sanitization. Before
+token acquisition it writes ignored `reports/active-consent-receipt.json`, recording local-operator
+authorization verification, UTC timestamp, gateway target, source/merged-contract hashes, plan and
+scope hashes, and rule IDs. It fails closed if the consent, contracts, plan, scope, or rule IDs do
+not match the reviewed values. Do not execute this command without a newly recorded authorization
+for the active pass. A trap removes every token-flow artifact from the RAM-only volume even on
+consent or hash failures. Each execution also supplies a unique run identifier, so the 5xx monitor
+and scanner use a namespaced abort marker and cannot consume a prior run's abort. Reports remain
+ignored, require local review for redaction, and must never be committed.
 
 ## Cleanup
 

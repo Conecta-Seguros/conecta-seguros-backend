@@ -1,4 +1,7 @@
-# This plan is deliberately inert. Do not enable it without explicit written authorization.
+# This plan is deliberately inert. Do not enable it without a fresh written review.
+# The future input is reports/api-contracts/eligible-openapi.json, generated only by the
+# isolated non-scanner collector. It is OpenAPI 3.1.0 and contains only reviewed GET/HEAD operations.
+# Any future scanner must target only api-gateway:8080 and must not join the collector network.
 env:
   contexts:
     - name: conecta-dast-gateway
@@ -15,7 +18,8 @@ jobs:
   - type: openapi
     parameters:
       context: conecta-dast-gateway
-      # Set apiUrl and targetUrl only after confirming the approved service OpenAPI document.
+      # apiUrl must point to the generated, reviewed eligible-openapi.json artifact.
+      # Authentication headers are intentionally absent from version control.
     enabled: false
 
   - type: activeScan
@@ -26,8 +30,9 @@ jobs:
       defaultThreshold: High
       maxRuleDurationInMins: 2
       maxScanDurationInMins: 10
-      delayInMs: 1000
-      threadPerHost: 1
       maxAlertsPerRule: 5
       injectPluginIdInHeader: true
+      # Maximum one request per second; keep the request volume deliberately small.
+      delayInMs: 1000
+      threadPerHost: 1
     enabled: false

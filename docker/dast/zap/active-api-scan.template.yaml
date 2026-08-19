@@ -1,0 +1,117 @@
+# This source plan is deliberately inert. The consent-gated runner creates an enabled copy only in tmpfs.
+env:
+  parameters:
+    failOnError: true
+    continueOnFailure: false
+    progressToStdout: true
+  vars:
+    activeToken: "__DAST_ACTIVE_TOKEN__"
+  contexts:
+    - name: conecta-dast-active-gateway
+      urls:
+        - http://api-gateway:8080
+      includePaths:
+        - http://api-gateway:8080/api/v1/.*
+      excludePaths:
+        - http://api-gateway:8080/api/v1/payments/.*
+        - http://api-gateway:8080/api/v1/products/polizas/.*
+        - http://api-gateway:8080/api/v1/products/.*(renovar|reactivar|scheduler).*
+        - http://api-gateway:8080/api/v1/news/(archivos|descuentos)/.*
+        - http://api-gateway:8080/.*/admin/.*
+        - http://api-gateway:8080/actuator/.*
+        - http://api-gateway:8080/eureka/.*
+
+jobs:
+  - type: replacer
+    parameters:
+      deleteAllRules: true
+    rules:
+      - description: Inject the ephemeral bearer token only for the internal gateway API
+        url: http://api-gateway:8080/api/v1/.*
+        method: ""
+        matchType: req_header
+        matchString: Authorization
+        matchRegex: false
+        replacementString: Bearer ${activeToken}
+        tokenProcessing: true
+
+  - type: openapi
+    parameters:
+      apiFile: /zap/contracts/eligible-openapi.json
+      targetUrl: http://api-gateway:8080
+      context: conecta-dast-active-gateway
+    enabled: false # ACTIVE_CONSENT_REQUIRED
+
+  - type: activeScan-config
+    parameters:
+      maxRuleDurationInMins: 1
+      maxScanDurationInMins: 8
+      maxAlertsPerRule: 3
+      handleAntiCSRFTokens: false
+      injectPluginIdInHeader: false
+      threadPerHost: 1
+    inputVectors:
+      urlQueryStringAndDataDrivenNodes:
+        enabled: true
+        addParam: false
+        odata: false
+      postData:
+        enabled: false
+        multiPartFormData: false
+        xml: false
+        json:
+          enabled: false
+          scanNullValues: false
+        googleWebToolkit: false
+        directWebRemoting: false
+      urlPath: true
+      httpHeaders:
+        enabled: false
+        allRequests: false
+      cookieData:
+        enabled: false
+        encodeCookieValues: false
+      scripts: false
+
+  - type: activeScan-policy
+    parameters:
+      name: Conecta low-risk query-path only
+    policyDefinition:
+      defaultStrength: Low
+      defaultThreshold: Off
+      rules:
+        - id: 6
+          name: Path Traversal
+          strength: Low
+          threshold: Low
+        - id: 40018
+          name: SQL Injection
+          strength: Low
+          threshold: Low
+
+  - type: activeScan
+    parameters:
+      context: conecta-dast-active-gateway
+      url: http://api-gateway:8080/api/v1/
+      policy: Conecta low-risk query-path only
+      defaultStrength: Low
+      defaultThreshold: Off
+      maxRuleDurationInMins: 1
+      maxScanDurationInMins: 8
+      maxAlertsPerRule: 3
+      addQueryParam: false
+      delayInMs: 1000
+      handleAntiCSRFTokens: false
+      injectPluginIdInHeader: false
+      scanHeadersAllRequests: false
+      threadPerHost: 1
+    enabled: false # ACTIVE_CONSENT_REQUIRED
+
+  - type: report
+    parameters:
+      template: risk-confidence-html
+      reportDir: /zap/reports
+      reportFile: active-api-report.html
+      reportTitle: Conecta Seguros authorized local active API scan
+      reportDescription: Authenticated low-risk GET/HEAD query and path injection scan through the isolated gateway.
+      displayReport: false

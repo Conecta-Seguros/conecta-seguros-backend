@@ -14,6 +14,27 @@ any realm mutation. On creation it records a fixed DAST marker and the secret
 refuses every other existing realm. It creates the following local-only objects idempotently on a
 new DAST volume:
 
+## Canonical hostname and relay
+
+The Keycloak 26 server uses `KC_HOSTNAME=http://keycloak:8181` and
+`KC_HOSTNAME_STRICT=true`. This is a full canonical hostname:v2 URL, so generated frontend URLs do
+not depend on incoming request headers. The application-side relay forwards `Host: keycloak:8181`
+exactly and does not emit `Forwarded` or `X-Forwarded-*` headers. Consequently, no
+`KC_PROXY_HEADERS` or `KC_PROXY_TRUSTED_ADDRESSES` setting is enabled: there is no proxy-header
+trust boundary to configure. This avoids trusting client-supplied forwarding metadata while keeping
+the issuer and OIDC discovery endpoints equal to the service `KEYCLOAK_*_URI` values.
+
+The relay is the digest-pinned `nginxinc/nginx-unprivileged` image, which runs as UID/GID `101`.
+It uses a UID/GID-101-owned `/tmp` tmpfs for Nginx runtime files, while its root filesystem remains
+read-only and all Linux capabilities remain dropped. It has no published host port. This prevents
+the standard Nginx entrypoint from needing `chown`; do not run the relay as root or add `CAP_CHOWN`.
+
+This follows the Keycloak 26 hostname and reverse-proxy guidance: configure a full hostname URL for
+fixed URLs, and enable proxy-header parsing only when the proxy correctly overwrites the selected
+header family and its source is trusted. See
+<https://www.keycloak.org/server/hostname> and
+<https://www.keycloak.org/server/reverseproxy>.
+
 1. Realm: `KEYCLOAK_REALM`.
 2. Confidential gateway client: `KEYCLOAK_CLIENT_ID`, with the secret from
    `KEYCLOAK_CLIENT_SECRET` and the sole redirect URI
@@ -21,9 +42,14 @@ new DAST volume:
 3. Confidential `products-service-internal` service-account client, with the secret from
    `CLIENTS_SERVICE_INTERNAL_CLIENT_SECRET`.
 4. Confidential direct-grant DAST client: `DAST_API_CLIENT_ID` and
-   `DAST_API_CLIENT_SECRET`.
-5. One enabled synthetic DAST user: `DAST_API_USERNAME` and `DAST_API_PASSWORD`, assigned only
-   the realm role named by `DAST_API_REALM_ROLE`.
+   `DAST_API_CLIENT_SECRET`, with only the `clients-service` token audience required by the
+   approved gateway authorization probe. It does not add audiences for excluded services.
+5. One enabled synthetic DAST user: `DAST_API_USERNAME` and `DAST_API_PASSWORD`, assigned exactly
+   the realm role named by `DAST_API_REALM_ROLE`. On every run it revokes every direct realm-role
+   mapping, assigns the configured role, and fails unless the effective realm-role set is exactly
+   that one role. The bootstrap supplies a fixed `.invalid` email and synthetic name because
+   Keycloak's default user profile requires those fields for a direct grant; it does not send email
+   or create external identities.
 
 All passwords, client secrets, and `DAST_REALM_MANAGEMENT_TOKEN` must be generated locally with
 `openssl rand -hex 32`. Do not use production administrative credentials: `KEYCLOAK_ADMIN_*` is a
@@ -44,8 +70,9 @@ runtime validations required before any disabled API/active plan can be consider
 
 ## Reproducibility and rotation
 
-The job is repeat-safe when `.env` values are unchanged. Existing clients/users are left unchanged
-on repeated runs so a changed secret cannot silently diverge from Keycloak. The realm-management
+The job is repeat-safe when `.env` values are unchanged. Existing client secrets and user passwords
+are left unchanged on repeated runs so a changed secret cannot silently diverge from Keycloak; the
+synthetic user's profile and realm-role mappings are deliberately reconciled. The realm-management
 token also must remain unchanged: a mismatch deliberately refuses the realm. To rotate a value, use
 a fresh explicitly reviewed local DAST Keycloak volume and run the bootstrap again. Do not export a
 realm into this repository: exports can contain users and client secrets.
