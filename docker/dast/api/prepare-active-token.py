@@ -30,7 +30,7 @@ RULE_IDS = (6, 40018)
 EXPECTED_AUDIENCE = "clients-service"
 # This is the reviewed, inert source plan. Any edit requires an explicit security review and
 # an update to this value; accepting a plan merely because it contains a few safe substrings is unsafe.
-APPROVED_PLAN_SHA256 = "a61d7ec750af07b475f94bb8c1f8c1a539ae0d00aa9b576a2cd21722e722a639"
+APPROVED_PLAN_SHA256 = "ebe82ce1dbad699a7538dc8156a860033de56714c48a833a88c93ff2bdba902a"
 ALLOWED_PATH_PREFIXES = (
     "/api/v1/clients/aseguradoras", "/api/v1/clients/departamentos", "/api/v1/clients/juzgados",
     "/api/v1/clients/municipios", "/api/v1/clients/sedes", "/api/v1/clients/seccionales",

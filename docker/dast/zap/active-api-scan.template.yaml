@@ -78,7 +78,7 @@ jobs:
       name: Conecta low-risk query-path only
     policyDefinition:
       defaultStrength: Low
-      defaultThreshold: Off
+      defaultThreshold: "Off"
       rules:
         - id: 6
           name: Path Traversal
@@ -95,7 +95,7 @@ jobs:
       url: http://api-gateway:8080/api/v1/
       policy: Conecta low-risk query-path only
       defaultStrength: Low
-      defaultThreshold: Off
+      defaultThreshold: "Off"
       maxRuleDurationInMins: 1
       maxScanDurationInMins: 8
       maxAlertsPerRule: 3
