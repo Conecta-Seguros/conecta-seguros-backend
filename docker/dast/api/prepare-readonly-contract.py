@@ -144,7 +144,7 @@ def filter_document(document: dict) -> tuple[dict, int]:
 
 
 def namespace_components(document: dict, service: str) -> dict:
-    """Avoid collisions while preserving references in a merged multi-service contract."""
+    """Avoid component and operation identifier collisions in a merged service contract."""
     namespaced = json.loads(json.dumps(document))
     components = namespaced.get("components", {})
     reference_map = {
@@ -171,6 +171,15 @@ def namespace_components(document: dict, service: str) -> dict:
                 f"{service}__{component_name}": component_value
                 for component_name, component_value in component_values.items()
             }
+    for path_item in namespaced.get("paths", {}).values():
+        if not isinstance(path_item, dict):
+            continue
+        for method, operation in path_item.items():
+            if method.lower() not in {"get", "head"} or not isinstance(operation, dict):
+                continue
+            operation_id = operation.get("operationId")
+            if isinstance(operation_id, str) and operation_id:
+                operation["operationId"] = f"{service}__{operation_id}"
     return namespaced
 
 

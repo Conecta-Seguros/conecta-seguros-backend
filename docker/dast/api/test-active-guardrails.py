@@ -35,6 +35,12 @@ issuer_validator = importlib.util.module_from_spec(issuer_validator_spec)
 assert issuer_validator_spec.loader is not None
 issuer_validator_spec.loader.exec_module(issuer_validator)
 
+READONLY_CONTRACT_PATH = ROOT / "api" / "prepare-readonly-contract.py"
+readonly_contract_spec = importlib.util.spec_from_file_location("prepare_readonly_contract", READONLY_CONTRACT_PATH)
+readonly_contract = importlib.util.module_from_spec(readonly_contract_spec)
+assert readonly_contract_spec.loader is not None
+readonly_contract_spec.loader.exec_module(readonly_contract)
+
 
 def contract(method: str = "get", count: int = 40) -> bytes:
     operations = module.APPROVED_OPERATIONS[:count]
@@ -288,6 +294,13 @@ assert_rejected(contract(count=39), {"eligible_contract_sha256": hashlib.sha256(
 assert_rejected(safe, {"eligible_contract_sha256": "0" * 64, "eligible_operations": 40})
 out_of_scope = contract().replace(b'"/api/v1/clients/municipios"', b'"/api/v1/payments/municipios"')
 assert_rejected(out_of_scope, {"eligible_contract_sha256": hashlib.sha256(out_of_scope).hexdigest(), "eligible_operations": 40})
+
+duplicate_operation_document = {
+    "openapi": "3.1.0",
+    "paths": {"/api/v1/clients/sedes": {"get": {"operationId": "list"}}},
+}
+assert readonly_contract.namespace_components(duplicate_operation_document, "clients")["paths"]["/api/v1/clients/sedes"]["get"]["operationId"] == "clients__list"
+assert readonly_contract.namespace_components(duplicate_operation_document, "products")["paths"]["/api/v1/clients/sedes"]["get"]["operationId"] == "products__list"
 
 module.PLAN_PATH = ROOT / "zap" / "active-api-scan.template.yaml"
 plan_hash, scope_hash = module.validated_plan()
