@@ -503,6 +503,8 @@ services:
     environment:
       DAST_ACTIVE_CONSENT: ${DAST_ACTIVE_CONSENT:-}
       DAST_ACTIVE_RUN_ID: ${DAST_ACTIVE_RUN_ID:-}
+      # Java preferences default below $HOME, which is read-only. Keep them in ZAP's writable tmpfs state.
+      JAVA_TOOL_OPTIONS: -Djava.util.prefs.userRoot=/home/zap/.ZAP
     depends_on:
       api-gateway: {condition: service_healthy}
     volumes:
