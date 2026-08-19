@@ -12,7 +12,8 @@ from pathlib import Path
 
 
 REDACTED = "[REDACTED]"
-MAX_OUTPUT_BYTES = 10 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
+MAX_CAPTURE_BYTES = 5 * MAX_ARTIFACT_BYTES
 PATTERNS = (
     # Remove entire request/response blocks if a future template renders them.
     (re.compile(r"<(?:request|response)(?:header|body)[^>]*>.*?</(?:request|response)(?:header|body)>", re.IGNORECASE | re.DOTALL), REDACTED),
@@ -37,16 +38,20 @@ def sanitize(text: str) -> str:
     return text
 
 
-def sanitize_file(path: Path) -> None:
+def sanitized_bytes(path: Path) -> bytes:
     try:
         payload = path.read_bytes()
     except OSError as error:
         raise SystemExit(f"Expected active-scan output is missing or unreadable: {path.name}") from error
-    if len(payload) > MAX_OUTPUT_BYTES:
-        raise SystemExit(f"Refusing to sanitize {path.name}: each output is limited to {MAX_OUTPUT_BYTES} bytes.")
+    if len(payload) >= MAX_ARTIFACT_BYTES:
+        raise SystemExit(f"Refusing to sanitize {path.name}: each artifact must be smaller than {MAX_ARTIFACT_BYTES} bytes.")
     sanitized = sanitize(payload.decode("utf-8", errors="replace")).encode("utf-8")
-    if len(sanitized) > MAX_OUTPUT_BYTES:
-        raise SystemExit(f"Refusing to write {path.name}: sanitized output exceeds {MAX_OUTPUT_BYTES} bytes.")
+    if len(sanitized) >= MAX_ARTIFACT_BYTES:
+        raise SystemExit(f"Refusing to write {path.name}: sanitized output reaches the {MAX_ARTIFACT_BYTES}-byte artifact limit.")
+    return sanitized
+
+
+def write_sanitized(path: Path, sanitized: bytes) -> None:
     temporary_name = None
     try:
         descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -61,6 +66,55 @@ def sanitize_file(path: Path) -> None:
             Path(temporary_name).unlink(missing_ok=True)
 
 
+def sanitize_file(path: Path) -> None:
+    write_sanitized(path, sanitized_bytes(path))
+
+
+def publish_sanitized(source: Path, destination: Path) -> None:
+    write_sanitized(destination, sanitized_bytes(source))
+
+
+ARTIFACTS = (
+    ("zap-stdout.log", "active-api-zap-stdout.log", True),
+    ("zap-stderr.log", "active-api-zap-stderr.log", True),
+    ("zap.log", "active-api-zap.log", True),
+    ("zap-capture-errors.log", "active-api-zap-capture-errors.log", False),
+    ("active-api-report.html", "active-api-report.html", False),
+)
+
+
+def publish_existing_artifacts(raw_directory: Path, report_directory: Path) -> list[str]:
+    existing: list[tuple[Path, Path]] = []
+    errors: list[str] = []
+    for source_name, destination_name, required in ARTIFACTS:
+        source = raw_directory / source_name
+        if not source.exists():
+            if required:
+                errors.append(f"missing required artifact: {source_name}")
+            continue
+        if not source.is_file():
+            errors.append(f"unreadable artifact: {source_name}")
+            continue
+        try:
+            size = source.stat().st_size
+        except OSError:
+            errors.append(f"unreadable artifact: {source_name}")
+            continue
+        if size >= MAX_ARTIFACT_BYTES:
+            errors.append(f"artifact reached the {MAX_ARTIFACT_BYTES}-byte limit: {source_name}")
+            continue
+        existing.append((source, report_directory / destination_name))
+    if sum(source.stat().st_size for source, _ in existing) >= MAX_CAPTURE_BYTES:
+        errors.append(f"aggregate capture reached the {MAX_CAPTURE_BYTES}-byte limit")
+        return errors
+    for source, destination in existing:
+        try:
+            publish_sanitized(source, destination)
+        except (OSError, SystemExit) as error:
+            errors.append(f"could not publish {source.name}: {error}")
+    return errors
+
+
 def main() -> int:
     lifecycle = Path("/dast/reports/active-api-lifecycle.json")
     try:
@@ -71,9 +125,13 @@ def main() -> int:
         return 0
     if lifecycle_state != '{"scan":"started"}\n':
         raise SystemExit("Active-scan lifecycle receipt is invalid.")
-    for name in sys.argv[1:]:
-        path = Path(name)
-        sanitize_file(path)
+    if len(sys.argv) != 3:
+        raise SystemExit("Expected RAM-only source and persistent report directories.")
+    raw_directory = Path(sys.argv[1])
+    report_directory = Path(sys.argv[2])
+    errors = publish_existing_artifacts(raw_directory, report_directory)
+    if errors:
+        raise SystemExit("Active-scan diagnostic capture incomplete: " + "; ".join(errors))
     return 0
 
 

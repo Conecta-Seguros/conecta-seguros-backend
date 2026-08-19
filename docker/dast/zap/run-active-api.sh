@@ -19,8 +19,10 @@ esac
 abort_reason="/dast/control/${DAST_ACTIVE_RUN_ID}.abort.reason"
 run_id=${DAST_ACTIVE_RUN_ID}
 lifecycle=/zap/reports/active-api-lifecycle.json
+output_dir=/zap/output
+max_artifact_bytes=$((10 * 1024 * 1024))
 umask 077
-rm -f /zap/reports/active-api-report.html /zap/reports/active-api-execution.log
+rm -f "$output_dir/active-api-report.html" "$output_dir/zap-stdout.log" "$output_dir/zap-stderr.log" "$output_dir/zap.log" "$output_dir/zap-capture-errors.log"
 printf '%s\n' '{"scan":"not_started"}' > "$lifecycle"
 marker_matches_run() {
   [ -f "$1" ] && printf '%s\n' "$run_id" | cmp -s - "$1"
@@ -58,12 +60,25 @@ sed "s|__DAST_ACTIVE_TOKEN__|$token|; s/enabled: false # ACTIVE_CONSENT_REQUIRED
   /zap/wrk/active-api-scan.template.yaml > "$plan"
 unset token
 printf '%s\n' '{"scan":"started"}' > "$lifecycle"
-zap.sh -cmd -autorun "$plan" >/tmp/zap-active.log 2>&1 || status=$?
+# Every raw artifact has a hard 10 MiB ceiling. The sanitizer rejects a file at that boundary,
+# so an interrupted write can never be published as a complete diagnostic artifact.
+ulimit -f $((max_artifact_bytes / 512))
+zap.sh -cmd -autorun "$plan" >"$output_dir/zap-stdout.log" 2>"$output_dir/zap-stderr.log" || status=$?
 status=${status:-0}
 if [ -f "$abort_reason" ]; then
   status=70
 fi
-# Raw ZAP output remains only in container tmpfs. The offline sanitizer receives this reduced log.
-grep -E '^(INFO|WARN|ERROR|FAIL|PASS|\[)' /tmp/zap-active.log > /zap/reports/active-api-execution.log || true
-rm -f "$plan" /tmp/zap-active.log
+# ZAP's own log, stdout, and stderr remain in the RAM-only output volume until the network-isolated
+# sanitizer redacts them. Do not reduce by line prefix: AF errors are not consistently prefixed.
+# Capture failures are diagnostic only: ZAP's status remains the process result reported to the caller.
+if [ -f /home/zap/.ZAP/zap.log ]; then
+  if [ "$(wc -c < /home/zap/.ZAP/zap.log)" -ge "$max_artifact_bytes" ]; then
+    printf '%s\n' 'ZAP diagnostic capture failed: zap.log reached the 10 MiB artifact limit.' > "$output_dir/zap-capture-errors.log"
+  elif ! cp /home/zap/.ZAP/zap.log "$output_dir/zap.log"; then
+    printf '%s\n' 'ZAP diagnostic capture failed: zap.log could not be copied to the RAM-only output volume.' > "$output_dir/zap-capture-errors.log"
+  fi
+else
+  printf '%s\n' 'ZAP diagnostic capture failed: zap.log was not created.' > "$output_dir/zap-capture-errors.log"
+fi
+rm -f "$plan"
 exit "$status"

@@ -226,13 +226,15 @@ reads, and deletes the token before starting; the runner cannot delete an unclai
 can read it. ZAP joins only `dast-scanner` (gateway) and the token bridge;
 it has no Keycloak, microservice, database, Eureka, or host-network route. The monitor joins only
 the token bridge and uses ZAP's local API to stop ZAP after three consecutive gateway 5xx responses.
-No token is written to a versioned file, report, or container log; the runner stores ZAP's raw log
-only in container tmpfs. A network-isolated sanitizer then processes the reduced execution log and
-the alert-only `risk-confidence-html` report under ignored `reports/`. The report template avoids
-request/response sections. The sanitizer removes Authorization/Bearer values, JWT-shaped values,
-password/token fields, emails, and plausible document or telephone numbers. This is defense in
-depth, not a claim of perfect redaction for arbitrary report formats: do not change templates or
-retain/export reports without local review.
+No token is written to a versioned file, report, or container log. ZAP's stdout, stderr, own log,
+and generated report first remain in a dedicated RAM-only output volume. After ZAP exits, the
+network-isolated sanitizer reads that volume and atomically publishes only sanitized copies under
+ignored `reports/`; it never persists raw diagnostics. This retains complete Automation Framework
+errors instead of filtering them by line prefix, while preserving the scanner exit code. The report
+template avoids request/response sections. The sanitizer removes Authorization/Bearer values,
+JWT-shaped values, password/token fields, emails, and plausible document or telephone numbers.
+This is defense in depth, not a claim of perfect redaction for arbitrary report formats: do not
+change templates or retain/export reports without local review.
 
 The runtime policy is intentionally narrow: one thread, one request per second, Low strength,
 eight minutes total, one minute per rule, and three alerts per rule. Its allowlist enables only
@@ -244,9 +246,10 @@ by generated contract and by the ZAP context.
 
 The offline sanitizer is defense in depth, not a guarantee for arbitrary ZAP templates. It redacts
 Authorization/Bearer/JWT material, `X-Api-Key`, cookies, token/password/`secret` fields and common
-PII patterns. It processes each report independently only up to **10 MiB** and writes a temporary
-file followed by an atomic rename; an oversized or failed file blocks publication and leaves no
-sanitizer temporary file. This limit is intentionally honest: larger raw output requires local
+PII patterns. It accepts five artifacts, each strictly below **10 MiB**, for a **50 MiB** aggregate
+budget. Their RAM-only tmpfs is **64 MiB**, leaving write headroom. A file at its limit, an oversized
+aggregate, or a failed capture is reported explicitly and is never published; existing safe artifacts
+are still sanitized atomically. This limit is intentionally honest: larger raw output requires local
 security review rather than claiming it was safely redacted.
 
 Run this **only** with fresh explicit consent for this exact active pass; it is distinct from the
@@ -264,7 +267,9 @@ cleaning lifecycle files. ZAP's exit status is returned even if sanitization has
 failure. Before token acquisition it writes ignored `reports/active-consent-receipt.json`, recording local-operator
 authorization verification, UTC timestamp, gateway target, source/merged-contract hashes, plan and
 scope hashes, and rule IDs. It fails closed if the consent, contracts, plan, scope, or rule IDs do
-not match the reviewed values. Do not execute this command without a newly recorded authorization
+not match the reviewed values. The runner always returns ZAP's actual exit status; diagnostic capture
+errors are emitted separately and never replace it. Do not execute this command without a newly
+recorded authorization
 for the active pass. A trap stops ZAP before removing every token-flow artifact from the RAM-only
 volume, including on consent or hash failures. The scanner writes a non-secret lifecycle receipt;
 the network-isolated sanitizer treats a confirmed `not_started` receipt as informational, preserving

@@ -511,6 +511,7 @@ services:
       - ./zap:/zap/wrk:ro
       - ./reports/api-contracts:/zap/contracts:ro
       - ./reports:/zap/reports
+      - dast-active-output:/zap/output
       - dast-active-token:/dast/token
       - dast-active-control:/dast/control:ro
     networks: [dast-scanner, dast-active-token-bridge]
@@ -548,10 +549,11 @@ services:
     image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
     profiles: [dast-active-api]
     user: "1000:1000"
-    entrypoint: ["python", "/dast/api/sanitize-active-output.py", "/dast/reports/active-api-report.html", "/dast/reports/active-api-execution.log"]
+    entrypoint: ["python", "/dast/api/sanitize-active-output.py", "/dast/raw", "/dast/reports"]
     volumes:
       - ./api:/dast/api:ro
       - ./reports:/dast/reports
+      - dast-active-output:/dast/raw
     network_mode: none
     read_only: true
     tmpfs: [/tmp]
@@ -580,6 +582,14 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: uid=1000,gid=1000,mode=0700,size=1m
+  dast-active-output:
+    name: conecta_dast_active_output
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      # Five artifacts are each capped below 10 MiB; 64 MiB leaves 14 MiB of write headroom.
+      o: uid=1000,gid=1000,mode=0700,size=64m
 
 networks:
   dast:

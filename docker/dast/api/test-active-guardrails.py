@@ -12,6 +12,7 @@ import tempfile
 import time
 import stat
 import re
+import os
 
 import yaml
 
@@ -150,10 +151,48 @@ def scanner_marker_matches(scanner_script: str, marker: Path, run_id: str) -> bo
     return result.returncode == 0
 
 
+def runner_status(scan_status: int, sanitizer_status: int) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory() as directory:
+        fake_bin = Path(directory) / "bin"
+        fake_bin.mkdir()
+        fake_docker = fake_bin / "docker"
+        fake_docker.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *\" wait zap-active\"*) exit \"${FAKE_SCAN_STATUS}\" ;;\n"
+            "  *\" dast-active-report-sanitizer\"*) exit \"${FAKE_SANITIZER_STATUS}\" ;;\n"
+            "esac\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_docker.chmod(0o755)
+        environment = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "DAST_ACTIVE_CONSENT": "I_HAVE_FRESH_ACTIVE_DAST_AUTHORIZATION",
+            "FAKE_SCAN_STATUS": str(scan_status),
+            "FAKE_SANITIZER_STATUS": str(sanitizer_status),
+        }
+        return subprocess.run([str(ROOT / "run-active-api-scan.sh")], env=environment, capture_output=True, text=True)
+
+
 compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
 scanner_script = (ROOT / "zap" / "run-active-api.sh").read_text(encoding="utf-8")
 assert scanner_script.count('marker_matches_run "$runner_ready"') == 2
 assert 'marker_matches_run "$scanner_consumed" || printf' in scanner_script
+assert "grep -E" not in scanner_script
+assert 'zap.sh -cmd -autorun "$plan" >"$output_dir/zap-stdout.log" 2>"$output_dir/zap-stderr.log"' in scanner_script
+assert 'cp /home/zap/.ZAP/zap.log "$output_dir/zap.log"' in scanner_script
+assert 'ulimit -f $((max_artifact_bytes / 512))' in scanner_script
+assert 'exit "$status"' in scanner_script
+runner_script = (ROOT / "run-active-api-scan.sh").read_text(encoding="utf-8")
+assert 'exit "$scan_status"' in runner_script
+assert 'preserving ZAP status $scan_status' in runner_script
+failed_scan = runner_status(23, 9)
+assert failed_scan.returncode == 23
+successful_scan_with_diagnostic_failure = runner_status(0, 9)
+assert successful_scan_with_diagnostic_failure.returncode == 0
+assert "preserving ZAP status 0" in successful_scan_with_diagnostic_failure.stderr
 services = compose["services"]
 keycloak_networks = {
     "dast-keycloak-app-proxy": "keycloak-proxy",
@@ -174,6 +213,14 @@ for service in ("dast-active-token-runner", "zap-active"):
 token_volume = compose["volumes"]["dast-active-token"]
 assert token_volume["driver_opts"]["type"] == "tmpfs"
 assert "uid=1000,gid=1000,mode=0700" in token_volume["driver_opts"]["o"]
+output_volume = compose["volumes"]["dast-active-output"]
+assert output_volume["driver_opts"]["type"] == "tmpfs"
+assert "uid=1000,gid=1000,mode=0700" in output_volume["driver_opts"]["o"]
+assert "size=64m" in output_volume["driver_opts"]["o"]
+assert sanitizer.MAX_CAPTURE_BYTES == 5 * sanitizer.MAX_ARTIFACT_BYTES
+assert "dast-active-output:/zap/output" in services["zap-active"]["volumes"]
+assert "dast-active-output:/dast/raw" in services["dast-active-report-sanitizer"]["volumes"]
+assert services["dast-active-report-sanitizer"]["network_mode"] == "none"
 for service in ("clients-service", "products-service", "payments-service", "news-service"):
     assert not set(services[service]["networks"]) & set(keycloak_networks)
 assert "ports" not in services["keycloak"]
@@ -357,14 +404,60 @@ with tempfile.TemporaryDirectory() as directory:
     sanitizer.sanitize_file(output)
     assert "customer@example.test" not in output.read_text(encoding="utf-8")
 
+    raw_output = temporary_root / "zap-stdout.log"
+    persisted_output = temporary_root / "active-api-zap-stdout.log"
+    raw_output.write_text(unsafe_output, encoding="utf-8")
+    sanitizer.publish_sanitized(raw_output, persisted_output)
+    assert "correct-horse" not in persisted_output.read_text(encoding="utf-8")
+
     oversized = temporary_root / "oversized.log"
-    oversized.write_bytes(b"x" * (sanitizer.MAX_OUTPUT_BYTES + 1))
+    oversized.write_bytes(b"x" * sanitizer.MAX_ARTIFACT_BYTES)
     try:
         sanitizer.sanitize_file(oversized)
     except SystemExit:
         pass
     else:
         raise AssertionError("oversized output was accepted")
+
+    raw_directory = temporary_root / "raw"
+    report_directory = temporary_root / "reports"
+    raw_directory.mkdir()
+    report_directory.mkdir()
+    for source_name, _, required in sanitizer.ARTIFACTS:
+        if required:
+            (raw_directory / source_name).write_text(unsafe_output, encoding="utf-8")
+    (raw_directory / "active-api-report.html").write_text("safe report", encoding="utf-8")
+    errors = sanitizer.publish_existing_artifacts(raw_directory, report_directory)
+    assert not errors
+    assert (report_directory / "active-api-zap-stdout.log").exists()
+
+    (raw_directory / "zap.log").unlink()
+    errors = sanitizer.publish_existing_artifacts(raw_directory, report_directory)
+    assert "missing required artifact: zap.log" in errors
+    assert (report_directory / "active-api-zap-stderr.log").exists()
+
+    (raw_directory / "zap.log").write_text("safe ZAP log", encoding="utf-8")
+    original_publish = sanitizer.publish_sanitized
+    sanitizer.publish_sanitized = lambda source, destination: (_ for _ in ()).throw(OSError("simulated copy failure")) if source.name == "zap.log" else original_publish(source, destination)
+    try:
+        errors = sanitizer.publish_existing_artifacts(raw_directory, report_directory)
+    finally:
+        sanitizer.publish_sanitized = original_publish
+    assert any("could not publish zap.log" in error for error in errors)
+    assert (report_directory / "active-api-zap-stdout.log").exists()
+
+    original_artifact_limit = sanitizer.MAX_ARTIFACT_BYTES
+    original_capture_limit = sanitizer.MAX_CAPTURE_BYTES
+    sanitizer.MAX_ARTIFACT_BYTES = 10
+    sanitizer.MAX_CAPTURE_BYTES = 15
+    try:
+        for source_name, _, _ in sanitizer.ARTIFACTS:
+            (raw_directory / source_name).write_bytes(b"safe")
+        errors = sanitizer.publish_existing_artifacts(raw_directory, report_directory)
+    finally:
+        sanitizer.MAX_ARTIFACT_BYTES = original_artifact_limit
+        sanitizer.MAX_CAPTURE_BYTES = original_capture_limit
+    assert any("aggregate capture reached" in error for error in errors)
 
     atomic = temporary_root / "atomic.log"
     atomic.write_text("secret=original", encoding="utf-8")

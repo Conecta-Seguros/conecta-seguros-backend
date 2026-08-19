@@ -44,11 +44,13 @@ compose wait zap-active
 scan_status=$?
 set -e
 
-# The sanitizer has no network route and receives only finished output files. Preserve ZAP's
-# failure code: a not-started lifecycle receipt is informational, never a replacement failure.
+# The sanitizer has no network route and receives only finished output files. Its failures are
+# diagnostic: ZAP's status is always the process result returned to the caller.
 set +e
 compose --profile dast-active-api run --rm --no-deps dast-active-report-sanitizer
 sanitize_status=$?
 set -e
-[ "$scan_status" -ne 0 ] && exit "$scan_status"
-exit "$sanitize_status"
+if [ "$sanitize_status" -ne 0 ]; then
+  printf '%s\n' "Active-scan diagnostic capture failed with status $sanitize_status; preserving ZAP status $scan_status." >&2
+fi
+exit "$scan_status"

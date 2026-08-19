@@ -110,7 +110,7 @@ jobs:
   - type: report
     parameters:
       template: risk-confidence-html
-      reportDir: /zap/reports
+      reportDir: /zap/output
       reportFile: active-api-report.html
       reportTitle: Conecta Seguros authorized local active API scan
       reportDescription: Authenticated low-risk GET/HEAD query and path injection scan through the isolated gateway.
