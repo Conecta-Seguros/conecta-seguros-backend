@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -18,6 +19,10 @@ CONSENT_VALUE = "I_HAVE_FRESH_ACTIVE_DAST_AUTHORIZATION"
 EXPECTED_OPERATIONS = 40
 CONTRACT_DIRECTORY = Path("/dast/reports/api-contracts")
 TOKEN_PATH = Path("/dast/token/access.token")
+RUNNER_READY_PATH = TOKEN_PATH.parent / "runner.ready"
+SCANNER_WAITING_PATH = TOKEN_PATH.parent / "scanner.waiting"
+SCANNER_CONSUMED_PATH = TOKEN_PATH.parent / "scanner.consumed"
+SCANNER_CANCELLED_PATH = TOKEN_PATH.parent / "scanner.cancelled"
 RECEIPT_PATH = Path("/dast/reports/active-consent-receipt.json")
 PLAN_PATH = Path("/dast/zap/active-api-scan.template.yaml")
 TARGET = "http://api-gateway:8080"
@@ -152,6 +157,35 @@ def write_ephemeral_approval(name: str, value: str) -> None:
     path.chmod(0o600)
 
 
+def require_run_id() -> str:
+    run_id = os.environ.get("DAST_ACTIVE_RUN_ID", "")
+    if not re.fullmatch(r"[A-Za-z0-9-]+", run_id):
+        raise GuardrailError("Active API scanning requires a valid run identifier.")
+    return run_id
+
+
+def write_lifecycle(path: Path, run_id: str) -> None:
+    path.write_text(run_id + "\n", encoding="ascii")
+    path.chmod(0o600)
+
+
+def matching_lifecycle(path: Path, run_id: str) -> bool:
+    try:
+        return path.read_text(encoding="ascii") == run_id + "\n"
+    except OSError:
+        return False
+
+
+def remove_token_flow_artifacts(*, keep_claimed: bool = False) -> None:
+    paths = [TOKEN_PATH, TOKEN_PATH.with_suffix(".tmp"),
+                 TOKEN_PATH.parent / "eligible-contract.sha256", TOKEN_PATH.parent / "active-plan.sha256",
+                 RUNNER_READY_PATH, SCANNER_WAITING_PATH, SCANNER_CONSUMED_PATH, SCANNER_CANCELLED_PATH]
+    if not keep_claimed:
+        paths.append(TOKEN_PATH.with_suffix(".claimed"))
+    for path in paths:
+        path.unlink(missing_ok=True)
+
+
 def decoded_jwt_payload(token: str) -> dict:
     parts = token.split(".")
     if len(parts) != 3:
@@ -227,6 +261,7 @@ def obtain_token() -> str:
 def main() -> int:
     if os.environ.get("DAST_ACTIVE_CONSENT") != CONSENT_VALUE:
         raise GuardrailError("Active API scanning requires fresh, specific consent; no token was requested.")
+    run_id = require_run_id()
     try:
         contract_bytes = (CONTRACT_DIRECTORY / "eligible-openapi.json").read_bytes()
         manifest = json.loads((CONTRACT_DIRECTORY / "manifest.json").read_text(encoding="utf-8"))
@@ -238,23 +273,55 @@ def main() -> int:
     contract_hash = hashlib.sha256(contract_bytes).hexdigest()
     write_receipt(contract_hash, source_hashes, plan_hash, scope_hash)
     TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    remove_token_flow_artifacts()
+    write_lifecycle(RUNNER_READY_PATH, run_id)
+    # Do not acquire a credential until the scanner has proved it is alive and bound to this run.
+    for _ in range(60):
+        if matching_lifecycle(SCANNER_WAITING_PATH, run_id):
+            break
+        time.sleep(1)
+    else:
+        remove_token_flow_artifacts()
+        raise GuardrailError("Authorized scanner did not request the ephemeral token.")
     write_ephemeral_approval("eligible-contract.sha256", contract_hash)
     write_ephemeral_approval("active-plan.sha256", plan_hash)
     token = obtain_token()
-    claims = decoded_jwt_payload(token)
-    exact_realm_role(claims, require_environment("DAST_API_REALM_ROLE"))
-    required_audience(claims)
-    temporary = TOKEN_PATH.with_suffix(".tmp")
-    temporary.write_text(token, encoding="utf-8")
-    temporary.chmod(0o600)
-    temporary.replace(TOKEN_PATH)
-    print(json.dumps({"active_contract_verified": True, "eligible_operations": EXPECTED_OPERATIONS, "token_prepared": True}, sort_keys=True))
-    return 0
+    try:
+        claims = decoded_jwt_payload(token)
+        exact_realm_role(claims, require_environment("DAST_API_REALM_ROLE"))
+        required_audience(claims)
+        temporary = TOKEN_PATH.with_suffix(".tmp")
+        temporary.write_text(token, encoding="utf-8")
+        temporary.chmod(0o600)
+        temporary.replace(TOKEN_PATH)
+    finally:
+        token = ""
+    # The scanner atomically claims the token before reading it. Until then, this producer never
+    # removes it; cancellation/expiry can only remove an unclaimed file.
+    for _ in range(60):
+        if matching_lifecycle(SCANNER_CONSUMED_PATH, run_id):
+            remove_token_flow_artifacts()
+            print(json.dumps({"active_contract_verified": True, "eligible_operations": EXPECTED_OPERATIONS, "token_consumed": True}, sort_keys=True))
+            return 0
+        if matching_lifecycle(SCANNER_CANCELLED_PATH, run_id):
+            remove_token_flow_artifacts()
+            raise GuardrailError("Authorized scanner cancelled before consuming the ephemeral token.")
+        time.sleep(1)
+    # A claimed token may still be open in ZAP, so timeout cleanup must not race its read.
+    if TOKEN_PATH.with_suffix(".claimed").exists():
+        # Do not unlink a claimed file: ZAP may still be reading it. The wrapper removes it only
+        # after stopping ZAP, and the scanner's EXIT trap removes it in ordinary termination.
+        remove_token_flow_artifacts(keep_claimed=True)
+        print(json.dumps({"active_token_runner": "blocked", "reason": "scanner claim was not confirmed"}, sort_keys=True), file=sys.stderr)
+        return 1
+    remove_token_flow_artifacts()
+    raise GuardrailError("Authorized scanner did not consume the ephemeral token.")
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except GuardrailError as error:
+        remove_token_flow_artifacts()
         print(json.dumps({"active_token_runner": "blocked", "reason": str(error)}, sort_keys=True), file=sys.stderr)
         raise SystemExit(1)

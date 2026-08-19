@@ -221,8 +221,9 @@ container tmpfs after the token runner validates the generated contract hash, th
 The active token runner is separate from ZAP. It alone can contact Keycloak through a dedicated
 runner-and-Keycloak-only internal network, verifies the exact one-role token claim and that `aud`
 includes the configured minimum `clients-service` audience, and places the short-lived token in a
-RAM-only Docker tmpfs volume. ZAP reads
-and deletes that token before starting. ZAP joins only `dast-scanner` (gateway) and the token bridge;
+RAM-only Docker tmpfs volume only after ZAP writes a run-bound waiting marker. ZAP atomically claims,
+reads, and deletes the token before starting; the runner cannot delete an unclaimed token while ZAP
+can read it. ZAP joins only `dast-scanner` (gateway) and the token bridge;
 it has no Keycloak, microservice, database, Eureka, or host-network route. The monitor joins only
 the token bridge and uses ZAP's local API to stop ZAP after three consecutive gateway 5xx responses.
 No token is written to a versioned file, report, or container log; the runner stores ZAP's raw log
@@ -256,14 +257,18 @@ DAST_ACTIVE_CONSENT=I_HAVE_FRESH_ACTIVE_DAST_AUTHORIZATION \
   docker/dast/run-active-api-scan.sh
 ```
 
-The deterministic runner first completes the token/receipt phase, then starts ZAP and its monitor
-without `--abort-on-container-exit`; ZAP's exit status is returned only after sanitization. Before
-token acquisition it writes ignored `reports/active-consent-receipt.json`, recording local-operator
+The deterministic runner first validates the contract and starts the isolated producer, then starts
+ZAP and its monitor without `--abort-on-container-exit`. The producer requests and publishes a token
+only after ZAP proves it is waiting for that exact run, and waits for ZAP's consumption receipt before
+cleaning lifecycle files. ZAP's exit status is returned even if sanitization has an independent
+failure. Before token acquisition it writes ignored `reports/active-consent-receipt.json`, recording local-operator
 authorization verification, UTC timestamp, gateway target, source/merged-contract hashes, plan and
 scope hashes, and rule IDs. It fails closed if the consent, contracts, plan, scope, or rule IDs do
 not match the reviewed values. Do not execute this command without a newly recorded authorization
-for the active pass. A trap removes every token-flow artifact from the RAM-only volume even on
-consent or hash failures. Each execution also supplies a unique run identifier, so the 5xx monitor
+for the active pass. A trap stops ZAP before removing every token-flow artifact from the RAM-only
+volume, including on consent or hash failures. The scanner writes a non-secret lifecycle receipt;
+the network-isolated sanitizer treats a confirmed `not_started` receipt as informational, preserving
+the original scanner error. Each execution also supplies a unique run identifier, so the 5xx monitor
 and scanner use a namespaced abort marker and cannot consume a prior run's abort. Reports remain
 ignored, require local review for redaction, and must never be committed.
 

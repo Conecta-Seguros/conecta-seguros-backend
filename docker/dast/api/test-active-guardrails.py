@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+import stat
+import re
 
 import yaml
 
@@ -131,7 +133,21 @@ def assert_issuer_token_rejected(token: str, jwks: dict, issuer: str, now: int) 
     raise AssertionError("unsafe issuer-validation token was accepted")
 
 
+def scanner_marker_matches(scanner_script: str, marker: Path, run_id: str) -> bool:
+    function = re.search(r"marker_matches_run\(\) \{\n.*?\n\}", scanner_script, re.DOTALL)
+    assert function is not None, "scanner marker matcher is missing"
+    result = subprocess.run(
+        ["/bin/sh", "-c", f'{function.group()}\nrun_id="$1"\nmarker_matches_run "$2"', "sh", run_id, str(marker)],
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0
+
+
 compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+scanner_script = (ROOT / "zap" / "run-active-api.sh").read_text(encoding="utf-8")
+assert scanner_script.count('marker_matches_run "$runner_ready"') == 2
+assert 'marker_matches_run "$scanner_consumed" || printf' in scanner_script
 services = compose["services"]
 keycloak_networks = {
     "dast-keycloak-app-proxy": "keycloak-proxy",
@@ -146,6 +162,12 @@ for network, helper in keycloak_networks.items():
 assert "dast" not in services["keycloak"]["networks"]
 for service in ("zap-active", "dast-active-monitor"):
     assert not set(services[service]["networks"]) & set(keycloak_networks)
+assert services["dast-active-token-runner"]["networks"] == ["dast-active-token-keycloak"]
+for service in ("dast-active-token-runner", "zap-active"):
+    assert services[service]["user"] == "1000:1000"
+token_volume = compose["volumes"]["dast-active-token"]
+assert token_volume["driver_opts"]["type"] == "tmpfs"
+assert "uid=1000,gid=1000,mode=0700" in token_volume["driver_opts"]["o"]
 for service in ("clients-service", "products-service", "payments-service", "news-service"):
     assert not set(services[service]["networks"]) & set(keycloak_networks)
 assert "ports" not in services["keycloak"]
@@ -319,12 +341,7 @@ with tempfile.TemporaryDirectory() as directory:
 
     output = temporary_root / "active-api-execution.log"
     output.write_text(unsafe_output, encoding="utf-8")
-    original_argv = sanitizer.sys.argv
-    sanitizer.sys.argv = ["sanitize-active-output.py", str(output)]
-    try:
-        assert sanitizer.main() == 0
-    finally:
-        sanitizer.sys.argv = original_argv
+    sanitizer.sanitize_file(output)
     assert "customer@example.test" not in output.read_text(encoding="utf-8")
 
     oversized = temporary_root / "oversized.log"
@@ -351,4 +368,36 @@ with tempfile.TemporaryDirectory() as directory:
         sanitizer.os.replace = original_replace
     assert atomic.read_text(encoding="utf-8") == "secret=original"
     assert not list(temporary_root.glob(".atomic.log.*.tmp"))
+
+    lifecycle = temporary_root / "active-api-lifecycle.json"
+    original_path = sanitizer.Path
+    original_argv = sanitizer.sys.argv
+    sanitizer.Path = lambda value: lifecycle if value == "/dast/reports/active-api-lifecycle.json" else original_path(value)
+    lifecycle.write_text('{"scan":"not_started"}\n', encoding="utf-8")
+    try:
+        sanitizer.sys.argv = ["sanitize-active-output.py", str(temporary_root / "missing.log")]
+        assert sanitizer.main() == 0
+    finally:
+        sanitizer.Path = original_path
+        sanitizer.sys.argv = original_argv
+
+    token_path = temporary_root / "access.token"
+    token_path.write_text("offline-token", encoding="utf-8")
+    token_path.chmod(0o600)
+    claimed_path = temporary_root / "access.claimed"
+    token_path.replace(claimed_path)
+    assert not token_path.exists() and claimed_path.read_text(encoding="utf-8") == "offline-token"
+    assert stat.S_IMODE(claimed_path.stat().st_mode) == 0o600
+
+    ready_marker = temporary_root / "runner.ready"
+    ready_marker.write_text("active-run\n", encoding="ascii")
+    assert scanner_marker_matches(scanner_script, ready_marker, "active-run")
+    for residual_marker in ("previous-run\n", "foreign-run\n", "active-run\n\n"):
+        ready_marker.write_text(residual_marker, encoding="ascii")
+        assert not scanner_marker_matches(scanner_script, ready_marker, "active-run"), residual_marker
+
+    consumed_marker = temporary_root / "scanner.consumed"
+    for foreign_marker in ("previous-run\n", "foreign-run\n", "active-run\n\n"):
+        consumed_marker.write_text(foreign_marker, encoding="ascii")
+        assert not scanner_marker_matches(scanner_script, consumed_marker, "active-run"), foreign_marker
 print("active DAST guardrails: OK")

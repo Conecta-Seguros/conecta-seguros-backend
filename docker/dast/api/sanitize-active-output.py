@@ -62,6 +62,15 @@ def sanitize_file(path: Path) -> None:
 
 
 def main() -> int:
+    lifecycle = Path("/dast/reports/active-api-lifecycle.json")
+    try:
+        lifecycle_state = lifecycle.read_text(encoding="utf-8")
+    except OSError as error:
+        raise SystemExit("Active-scan lifecycle receipt is missing or unreadable.") from error
+    if lifecycle_state == '{"scan":"not_started"}\n':
+        return 0
+    if lifecycle_state != '{"scan":"started"}\n':
+        raise SystemExit("Active-scan lifecycle receipt is invalid.")
     for name in sys.argv[1:]:
         path = Path(name)
         sanitize_file(path)

@@ -485,7 +485,9 @@ services:
       - ./reports:/dast/reports
       - ./zap/active-api-scan.template.yaml:/dast/zap/active-api-scan.template.yaml:ro
       - dast-active-token:/dast/token
-    networks: [dast-active-token-keycloak, dast-active-token-bridge]
+    # Token delivery is a tmpfs mount, not a network channel. Keeping this job off the bridge
+    # prevents it from reaching the scanner or monitor after it has authenticated to Keycloak.
+    networks: [dast-active-token-keycloak]
     read_only: true
     tmpfs: [/tmp]
     security_opt: [no-new-privileges:true]
