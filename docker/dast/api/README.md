@@ -50,3 +50,10 @@ JWT/Keycloak; when present, it must be a finite NumericDate. A documented 60-sec
 applies consistently: expiration is rejected after the skew window, while future `nbf` and `iat`
 values are rejected beyond it. Its sanitized evidence contains only verification booleans,
 the canonical issuer, and the required audience—never the bearer token or decoded claims.
+
+`prepare-news-readonly-contract.py` and `validate-news-gateway-contract.py` are a separate
+one-operation News phase. They use distinct `DAST_NEWS_*` clients and synthetic identities, verify
+the RS256 signature, canonical issuer, and `news-service` audience with the same validator, and
+require exactly `CONSULTA` or exactly `CONSULTANT` as applicable. The preflight requires the
+`CONSULTANT` request to receive 403 through the gateway before the `CONSULTA` request may require
+200. Both scripts are 1 RPS, retain no tokens or response bodies, and are not scanners.

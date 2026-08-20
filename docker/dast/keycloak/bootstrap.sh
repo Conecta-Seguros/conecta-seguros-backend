@@ -61,6 +61,24 @@ validate_dast_role() {
   esac
 }
 
+# This is deliberately evaluated before waiting for, authenticating to, or mutating Keycloak.
+# A typo must not convert an existing clients/products DAST identity into a News identity.
+validate_news_identity_isolation() {
+  for value in "$DAST_NEWS_CLIENT_ID" "$DAST_NEWS_CONSULTANT_CLIENT_ID" \
+    "$DAST_NEWS_USERNAME" "$DAST_NEWS_CONSULTANT_USERNAME"; do
+    [ -n "$value" ] || { printf '%s\n' "News DAST client IDs and usernames must be nonempty." >&2; exit 1; }
+  done
+
+  [ "$DAST_NEWS_CLIENT_ID" != "$DAST_NEWS_CONSULTANT_CLIENT_ID" ] || { printf '%s\n' "News DAST client IDs must be pairwise distinct." >&2; exit 1; }
+  [ "$DAST_NEWS_USERNAME" != "$DAST_NEWS_CONSULTANT_USERNAME" ] || { printf '%s\n' "News DAST usernames must be pairwise distinct." >&2; exit 1; }
+  for news_client in "$DAST_NEWS_CLIENT_ID" "$DAST_NEWS_CONSULTANT_CLIENT_ID"; do
+    [ "$news_client" != "$DAST_API_CLIENT_ID" ] || { printf '%s\n' "News DAST client IDs must not collide with DAST_API_CLIENT_ID." >&2; exit 1; }
+  done
+  for news_username in "$DAST_NEWS_USERNAME" "$DAST_NEWS_CONSULTANT_USERNAME"; do
+    [ "$news_username" != "$DAST_API_USERNAME" ] || { printf '%s\n' "News DAST usernames must not collide with DAST_API_USERNAME." >&2; exit 1; }
+  done
+}
+
 kcadm() {
   "$KCADM" "$@" --config "$KCADM_CONFIG"
 }
@@ -73,8 +91,10 @@ keycloak_is_ready() {
 for variable in \
   KEYCLOAK_URL KEYCLOAK_ADMIN_USERNAME KEYCLOAK_ADMIN_PASSWORD KEYCLOAK_REALM \
   KEYCLOAK_CLIENT_ID KEYCLOAK_CLIENT_SECRET CLIENTS_SERVICE_INTERNAL_CLIENT_SECRET \
-  DAST_API_CLIENT_ID DAST_API_CLIENT_SECRET DAST_API_USERNAME DAST_API_PASSWORD \
-  DAST_API_REALM_ROLE DAST_GATEWAY_PORT DAST_REALM_MANAGEMENT_TOKEN \
+   DAST_API_CLIENT_ID DAST_API_CLIENT_SECRET DAST_API_USERNAME DAST_API_PASSWORD \
+   DAST_API_REALM_ROLE DAST_NEWS_CLIENT_ID DAST_NEWS_CLIENT_SECRET DAST_NEWS_USERNAME \
+   DAST_NEWS_PASSWORD DAST_NEWS_CONSULTANT_CLIENT_ID DAST_NEWS_CONSULTANT_CLIENT_SECRET \
+   DAST_NEWS_CONSULTANT_USERNAME DAST_NEWS_CONSULTANT_PASSWORD DAST_GATEWAY_PORT DAST_REALM_MANAGEMENT_TOKEN \
   KEYCLOAK_HEALTH_HOST KEYCLOAK_HEALTH_PORT
 do
   require_value "$variable"
@@ -83,6 +103,7 @@ done
 validate_dast_realm
 validate_management_token
 validate_dast_role
+validate_news_identity_isolation
 
 attempt=1
 until keycloak_is_ready >/dev/null 2>&1
@@ -187,9 +208,55 @@ ensure_audience_mapper() {
 # Do not add audiences for excluded services: audience is part of this synthetic account's scope.
 ensure_audience_mapper "$DAST_API_CLIENT_ID" clients-service
 
+# News DAST uses separate clients and synthetic identities. Do not add news-service to the
+# existing clients/products DAST client: its audience is part of its least-privilege boundary.
+ensure_client "$DAST_NEWS_CLIENT_ID" "$DAST_NEWS_CLIENT_SECRET" \
+  "standardFlowEnabled=false directAccessGrantsEnabled=true serviceAccountsEnabled=false"
+ensure_client "$DAST_NEWS_CONSULTANT_CLIENT_ID" "$DAST_NEWS_CONSULTANT_CLIENT_SECRET" \
+  "standardFlowEnabled=false directAccessGrantsEnabled=true serviceAccountsEnabled=false"
+ensure_audience_mapper "$DAST_NEWS_CLIENT_ID" news-service
+ensure_audience_mapper "$DAST_NEWS_CONSULTANT_CLIENT_ID" news-service
+
 if ! kcadm get "roles/$DAST_API_REALM_ROLE" -r "$KEYCLOAK_REALM" >/dev/null 2>&1; then
   kcadm create roles -r "$KEYCLOAK_REALM" -s "name=$DAST_API_REALM_ROLE" >/dev/null
 fi
+
+for required_role in CONSULTA CONSULTANT; do
+  if ! kcadm get "roles/$required_role" -r "$KEYCLOAK_REALM" >/dev/null 2>&1; then
+    kcadm create roles -r "$KEYCLOAK_REALM" -s "name=$required_role" >/dev/null
+  fi
+done
+
+ensure_exact_user_role() {
+  username=$1
+  password=$2
+  role=$3
+  email=$4
+  user_id=$(kcadm get users -r "$KEYCLOAK_REALM" -q "username=$username" --fields id \
+    | tr -d '\n' \
+    | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  if [ -z "$user_id" ]; then
+    user_id=$(kcadm create users -r "$KEYCLOAK_REALM" \
+      -s "username=$username" -s enabled=true -s "email=$email" \
+      -s "firstName=DAST" -s "lastName=News Read Only" -s emailVerified=true -i)
+    kcadm set-password -r "$KEYCLOAK_REALM" --userid "$user_id" --new-password "$password" --temporary=false
+  fi
+  kcadm update "users/$user_id" -r "$KEYCLOAK_REALM" -s enabled=true -s "email=$email" \
+    -s "firstName=DAST" -s "lastName=News Read Only" -s emailVerified=true -s requiredActions=[] >/dev/null
+  kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$username" \
+    | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._:-]*\)".*/\1/p' \
+    | while IFS= read -r assigned_role; do
+        [ -n "$assigned_role" ] || continue
+        kcadm remove-roles -r "$KEYCLOAK_REALM" --uusername "$username" --rolename "$assigned_role" >/dev/null
+      done
+  kcadm add-roles -r "$KEYCLOAK_REALM" --uusername "$username" --rolename "$role" >/dev/null
+  effective_roles=$(kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$username" --effective \
+    | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._:-]*\)".*/\1/p')
+  [ "$effective_roles" = "$role" ] || { printf '%s\n' "DAST user effective realm roles are not exactly the required role; bootstrap is blocked." >&2; exit 1; }
+}
+
+ensure_exact_user_role "$DAST_NEWS_USERNAME" "$DAST_NEWS_PASSWORD" CONSULTA "dast-news-consulta@dast.invalid"
+ensure_exact_user_role "$DAST_NEWS_CONSULTANT_USERNAME" "$DAST_NEWS_CONSULTANT_PASSWORD" CONSULTANT "dast-news-consultant@dast.invalid"
 
 user_id=$(kcadm get users -r "$KEYCLOAK_REALM" -q "username=$DAST_API_USERNAME" --fields id \
   | tr -d '\n' \

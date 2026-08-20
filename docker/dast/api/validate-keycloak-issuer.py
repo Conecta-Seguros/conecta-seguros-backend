@@ -18,6 +18,9 @@ from urllib.request import Request, urlopen
 CONSENT_VALUE = "I_HAVE_FRESH_KEYCLOAK_ISSUER_VALIDATION_AUTHORIZATION"
 CANONICAL_BASE_URL = "http://keycloak:8181"
 REQUIRED_AUDIENCE = "clients-service"
+# The dedicated News direct-grant client emits only its configured service audience.
+# Accept exactly that audience; any additional service audience blocks the phase.
+NEWS_REQUIRED_AUDIENCES = frozenset({"news-service"})
 CLOCK_SKEW_SECONDS = 60
 # Keycloak's local realm signs access tokens with RSA. Restricting this proof to RS256
 # prevents algorithm confusion and makes the accepted cryptographic policy explicit.
@@ -158,13 +161,26 @@ def numeric_claim(claims: dict, name: str) -> Decimal:
     return numeric_value
 
 
-def validate_claims(claims: dict, issuer: str, now: int | Decimal) -> None:
-    if claims.get("iss") != issuer:
-        raise IssuerValidationError("Keycloak issuer validation failed: access-token issuer does not match canonical discovery issuer.")
+def validate_audiences(claims: dict, expected_audiences: frozenset[str]) -> None:
+    """Require an exact immutable audience set, not merely audience inclusion."""
     audience = claims.get("aud")
     audiences = [audience] if isinstance(audience, str) else audience
-    if not isinstance(audiences, list) or REQUIRED_AUDIENCE not in audiences or not all(isinstance(item, str) for item in audiences):
-        raise IssuerValidationError("Keycloak issuer validation failed: access-token audience does not include clients-service.")
+    if not isinstance(audiences, list) or not audiences or not all(isinstance(item, str) for item in audiences):
+        raise IssuerValidationError("Keycloak issuer validation failed: access-token audience is missing or malformed.")
+    if len(audiences) != len(set(audiences)) or frozenset(audiences) != expected_audiences:
+        raise IssuerValidationError("Keycloak issuer validation failed: access-token audiences differ from the immutable required audience set.")
+
+
+def validate_claims(claims: dict, issuer: str, now: int | Decimal, expected_audience: str = REQUIRED_AUDIENCE, expected_audiences: frozenset[str] | None = None) -> None:
+    if claims.get("iss") != issuer:
+        raise IssuerValidationError("Keycloak issuer validation failed: access-token issuer does not match canonical discovery issuer.")
+    if expected_audiences is not None:
+        validate_audiences(claims, expected_audiences)
+    else:
+        audience = claims.get("aud")
+        audiences = [audience] if isinstance(audience, str) else audience
+        if not isinstance(audiences, list) or expected_audience not in audiences or not all(isinstance(item, str) for item in audiences):
+            raise IssuerValidationError(f"Keycloak issuer validation failed: access-token audience does not include {expected_audience}.")
     expiration = numeric_claim(claims, "exp")
     issued_at = numeric_claim(claims, "iat")
     not_before = numeric_claim(claims, "nbf") if "nbf" in claims else None
@@ -177,7 +193,7 @@ def validate_claims(claims: dict, issuer: str, now: int | Decimal) -> None:
         raise IssuerValidationError("Keycloak issuer validation failed: access token was issued in the future.")
 
 
-def validate_access_token(token: str, jwks: dict, issuer: str, *, now: int | Decimal | None = None) -> None:
+def validate_access_token(token: str, jwks: dict, issuer: str, *, now: int | Decimal | None = None, expected_audience: str = REQUIRED_AUDIENCE, expected_audiences: frozenset[str] | None = None) -> None:
     header_segment, payload_segment, signature_segment = split_jwt(token)
     header = decode_json_segment(header_segment, "access-token header")
     claims = decode_json_segment(payload_segment, "access-token claims")
@@ -191,7 +207,7 @@ def validate_access_token(token: str, jwks: dict, issuer: str, *, now: int | Dec
     if jwk.get("alg") not in (None, algorithm) or jwk.get("use") not in (None, "sig"):
         raise IssuerValidationError("Keycloak issuer validation failed: JWKS key is not allowed for this token algorithm.")
     verify_signature(f"{header_segment}.{payload_segment}", signature_segment, jwk, ALLOWED_ALGORITHMS[algorithm])
-    validate_claims(claims, issuer, Decimal(str(time.time())) if now is None else now)
+    validate_claims(claims, issuer, Decimal(str(time.time())) if now is None else now, expected_audience, expected_audiences)
 
 
 def validate_discovery(discovery: dict, issuer: str) -> None:

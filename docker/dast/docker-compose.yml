@@ -148,7 +148,10 @@ services:
       dast-keycloak-bootstrap: {}
       dast-contract-collector-keycloak: {}
       dast-api-gateway-preflight-keycloak: {}
+      dast-news-contract-collector-keycloak: {}
+      dast-news-gateway-preflight-keycloak: {}
       dast-active-token-keycloak: {}
+      dast-news-active-token-keycloak: {}
       keycloak-db-network: {}
     healthcheck:
       test: ["CMD-SHELL", "bash -c \"{ printf 'HEAD /health/ready HTTP/1.0\\r\\n\\r\\n' >&0; grep 'HTTP/1.0 200'; } 0<>/dev/tcp/localhost/9000\""]
@@ -176,6 +179,14 @@ services:
       DAST_API_USERNAME: ${DAST_API_USERNAME:?Set DAST_API_USERNAME in docker/dast/.env}
       DAST_API_PASSWORD: ${DAST_API_PASSWORD:?Set DAST_API_PASSWORD in docker/dast/.env}
       DAST_API_REALM_ROLE: ${DAST_API_REALM_ROLE:?Set DAST_API_REALM_ROLE in docker/dast/.env}
+      DAST_NEWS_CLIENT_ID: ${DAST_NEWS_CLIENT_ID:?Set DAST_NEWS_CLIENT_ID in docker/dast/.env}
+      DAST_NEWS_CLIENT_SECRET: ${DAST_NEWS_CLIENT_SECRET:?Set DAST_NEWS_CLIENT_SECRET in docker/dast/.env}
+      DAST_NEWS_USERNAME: ${DAST_NEWS_USERNAME:?Set DAST_NEWS_USERNAME in docker/dast/.env}
+      DAST_NEWS_PASSWORD: ${DAST_NEWS_PASSWORD:?Set DAST_NEWS_PASSWORD in docker/dast/.env}
+      DAST_NEWS_CONSULTANT_CLIENT_ID: ${DAST_NEWS_CONSULTANT_CLIENT_ID:?Set DAST_NEWS_CONSULTANT_CLIENT_ID in docker/dast/.env}
+      DAST_NEWS_CONSULTANT_CLIENT_SECRET: ${DAST_NEWS_CONSULTANT_CLIENT_SECRET:?Set DAST_NEWS_CONSULTANT_CLIENT_SECRET in docker/dast/.env}
+      DAST_NEWS_CONSULTANT_USERNAME: ${DAST_NEWS_CONSULTANT_USERNAME:?Set DAST_NEWS_CONSULTANT_USERNAME in docker/dast/.env}
+      DAST_NEWS_CONSULTANT_PASSWORD: ${DAST_NEWS_CONSULTANT_PASSWORD:?Set DAST_NEWS_CONSULTANT_PASSWORD in docker/dast/.env}
       DAST_GATEWAY_PORT: ${DAST_GATEWAY_PORT:-18080}
     depends_on:
       keycloak:
@@ -204,6 +215,10 @@ services:
         aliases: [keycloak]
       dast-keycloak-app-proxy: {}
       dast-keycloak-issuer-validation:
+        aliases: [keycloak]
+      dast-news-contract-collector-keycloak:
+        aliases: [keycloak]
+      dast-news-gateway-preflight-keycloak:
         aliases: [keycloak]
     healthcheck:
       # The relay listens on IPv4; avoid localhost resolving to an unbound IPv6 address.
@@ -343,7 +358,7 @@ services:
       discovery-server: {condition: service_healthy}
       keycloak-bootstrap: {condition: service_completed_successfully}
       keycloak-proxy: {condition: service_healthy}
-    networks: [dast, dast-contract-collector, news-db-network]
+    networks: [dast, dast-contract-collector, dast-news-contract-collector, news-db-network]
     healthcheck:
       <<: *application-healthcheck
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8034/actuator/health/liveness"]
@@ -376,7 +391,7 @@ services:
       keycloak-proxy: {condition: service_healthy}
     ports:
       - "127.0.0.1:${DAST_GATEWAY_PORT:-18080}:8080"
-    networks: [dast, dast-ingress, dast-api-gateway-preflight, dast-scanner]
+    networks: [dast, dast-ingress, dast-api-gateway-preflight, dast-news-gateway-preflight, dast-scanner, dast-news-scanner]
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8080/actuator/health/liveness"]
       interval: 15s
@@ -457,6 +472,59 @@ services:
       - ./api:/dast/api:ro
       - ./reports:/dast/reports:ro
     networks: [dast-api-gateway-preflight, dast-api-gateway-preflight-keycloak]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-news-contract-collector:
+    # Non-scanning offline contract exporter. It is the only News helper allowed to reach the
+    # service documentation endpoint because the gateway intentionally does not aggregate docs.
+    image: conecta-dast-keycloak-jwt-validator:python3.13.15-openssl3.5.7-r0
+    pull_policy: build
+    build: {context: ./api, dockerfile: Dockerfile.jwt-validator}
+    profiles: [dast-news-contract-collector]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/prepare-news-readonly-contract.py"]
+    environment:
+      DAST_NEWS_READONLY_CONSENT: ${DAST_NEWS_READONLY_CONSENT:-}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:?Set KEYCLOAK_REALM in docker/dast/.env}
+      DAST_NEWS_CLIENT_ID: ${DAST_NEWS_CLIENT_ID:?Set DAST_NEWS_CLIENT_ID in docker/dast/.env}
+      DAST_NEWS_CLIENT_SECRET: ${DAST_NEWS_CLIENT_SECRET:?Set DAST_NEWS_CLIENT_SECRET in docker/dast/.env}
+      DAST_NEWS_USERNAME: ${DAST_NEWS_USERNAME:?Set DAST_NEWS_USERNAME in docker/dast/.env}
+      DAST_NEWS_PASSWORD: ${DAST_NEWS_PASSWORD:?Set DAST_NEWS_PASSWORD in docker/dast/.env}
+    depends_on: {keycloak: {condition: service_healthy}, news-service: {condition: service_healthy}}
+    volumes: [./api:/dast/api:ro, ./reports:/dast/reports]
+    networks: [dast-news-contract-collector, dast-news-contract-collector-keycloak]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-news-gateway-preflight:
+    # The News authorization proof reaches only the gateway and Keycloak relay networks.
+    image: conecta-dast-keycloak-jwt-validator:python3.13.15-openssl3.5.7-r0
+    pull_policy: build
+    build: {context: ./api, dockerfile: Dockerfile.jwt-validator}
+    profiles: [dast-news-gateway-preflight]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/validate-news-gateway-contract.py"]
+    environment:
+      DAST_NEWS_READONLY_CONSENT: ${DAST_NEWS_READONLY_CONSENT:-}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:?Set KEYCLOAK_REALM in docker/dast/.env}
+      DAST_NEWS_CLIENT_ID: ${DAST_NEWS_CLIENT_ID:?Set DAST_NEWS_CLIENT_ID in docker/dast/.env}
+      DAST_NEWS_CLIENT_SECRET: ${DAST_NEWS_CLIENT_SECRET:?Set DAST_NEWS_CLIENT_SECRET in docker/dast/.env}
+      DAST_NEWS_USERNAME: ${DAST_NEWS_USERNAME:?Set DAST_NEWS_USERNAME in docker/dast/.env}
+      DAST_NEWS_PASSWORD: ${DAST_NEWS_PASSWORD:?Set DAST_NEWS_PASSWORD in docker/dast/.env}
+      DAST_NEWS_CONSULTANT_CLIENT_ID: ${DAST_NEWS_CONSULTANT_CLIENT_ID:?Set DAST_NEWS_CONSULTANT_CLIENT_ID in docker/dast/.env}
+      DAST_NEWS_CONSULTANT_CLIENT_SECRET: ${DAST_NEWS_CONSULTANT_CLIENT_SECRET:?Set DAST_NEWS_CONSULTANT_CLIENT_SECRET in docker/dast/.env}
+      DAST_NEWS_CONSULTANT_USERNAME: ${DAST_NEWS_CONSULTANT_USERNAME:?Set DAST_NEWS_CONSULTANT_USERNAME in docker/dast/.env}
+      DAST_NEWS_CONSULTANT_PASSWORD: ${DAST_NEWS_CONSULTANT_PASSWORD:?Set DAST_NEWS_CONSULTANT_PASSWORD in docker/dast/.env}
+    depends_on: {api-gateway: {condition: service_healthy}}
+    volumes: [./api:/dast/api:ro, ./reports:/dast/reports:ro]
+    networks: [dast-news-gateway-preflight, dast-news-gateway-preflight-keycloak]
     read_only: true
     tmpfs: [/tmp]
     security_opt: [no-new-privileges:true]
@@ -581,6 +649,93 @@ services:
     cap_drop: [ALL]
     restart: "no"
 
+  dast-news-active-token-runner:
+    # The News-only producer is the sole News active component with a Keycloak route.
+    image: conecta-dast-keycloak-jwt-validator:python3.13.15-openssl3.5.7-r0
+    pull_policy: build
+    build: {context: ./api, dockerfile: Dockerfile.jwt-validator}
+    profiles: [dast-news-active-token]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/prepare-news-active-token.py"]
+    environment:
+      DAST_NEWS_ACTIVE_CONSENT: ${DAST_NEWS_ACTIVE_CONSENT:-}
+      DAST_NEWS_ACTIVE_RUN_ID: ${DAST_NEWS_ACTIVE_RUN_ID:-}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:?Set KEYCLOAK_REALM in docker/dast/.env}
+      DAST_NEWS_CLIENT_ID: ${DAST_NEWS_CLIENT_ID:?Set DAST_NEWS_CLIENT_ID in docker/dast/.env}
+      DAST_NEWS_CLIENT_SECRET: ${DAST_NEWS_CLIENT_SECRET:?Set DAST_NEWS_CLIENT_SECRET in docker/dast/.env}
+      DAST_NEWS_USERNAME: ${DAST_NEWS_USERNAME:?Set DAST_NEWS_USERNAME in docker/dast/.env}
+      DAST_NEWS_PASSWORD: ${DAST_NEWS_PASSWORD:?Set DAST_NEWS_PASSWORD in docker/dast/.env}
+    depends_on: {keycloak: {condition: service_healthy}}
+    volumes: [./api:/dast/api:ro, ./reports:/dast/reports, ./zap/news-active-api-scan.template.yaml:/dast/zap/news-active-api-scan.template.yaml:ro, dast-news-active-token:/dast/token]
+    networks: [dast-news-active-token-keycloak]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  zap-news-active:
+    # News ZAP reaches only the gateway and its dedicated token/monitor bridge.
+    image: ghcr.io/zaproxy/zaproxy@sha256:781a2bdaea47324e7bab583e2263f21d257b0aee61ed51521a5be45f5f5081ef
+    profiles: [dast-news-active-api]
+    user: "1000:1000"
+    entrypoint: ["/bin/sh", "/zap/wrk/run-news-active-api.sh"]
+    environment:
+      DAST_NEWS_ACTIVE_CONSENT: ${DAST_NEWS_ACTIVE_CONSENT:-}
+      DAST_NEWS_ACTIVE_RUN_ID: ${DAST_NEWS_ACTIVE_RUN_ID:-}
+      JAVA_TOOL_OPTIONS: -Djava.util.prefs.userRoot=/home/zap/.ZAP
+    depends_on: {api-gateway: {condition: service_healthy}, dast-news-active-output-keeper: {condition: service_started}}
+    volumes: [./zap:/zap/wrk:ro, ./reports/news-api-contract:/zap/contracts/news-api-contract:ro, ./reports:/zap/reports, dast-news-active-output:/zap/output, dast-news-active-token:/dast/token, dast-news-active-control:/dast/control:ro]
+    networks: [dast-news-scanner, dast-news-active-token-bridge]
+    read_only: true
+    tmpfs: [/tmp:mode=1777,uid=0,gid=0, /home/zap/.ZAP:mode=0700,uid=1000,gid=1000]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-news-active-output-keeper:
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-news-active-api]
+    user: "1000:1000"
+    entrypoint: ["python", "-c", "import time; time.sleep(3600)"]
+    volumes: [dast-news-active-output:/dast/raw:ro]
+    network_mode: none
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-news-active-monitor:
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-news-active-api]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/monitor-news-active-scan.py"]
+    environment:
+      DAST_NEWS_ACTIVE_CONSENT: ${DAST_NEWS_ACTIVE_CONSENT:-}
+      DAST_NEWS_ACTIVE_RUN_ID: ${DAST_NEWS_ACTIVE_RUN_ID:-}
+    depends_on: {zap-news-active: {condition: service_started}}
+    volumes: [./api:/dast/api:ro, dast-news-active-control:/dast/control]
+    networks: [dast-news-active-token-bridge]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-news-active-report-sanitizer:
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-news-active-api]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/sanitize-active-output.py", "/dast/raw", "/dast/reports", "news"]
+    volumes: [./api:/dast/api:ro, ./reports:/dast/reports, dast-news-active-output:/dast/raw]
+    network_mode: none
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
 volumes:
   clients-db-data: {name: conecta_dast_clients_db_data}
   products-db-data: {name: conecta_dast_products_db_data}
@@ -609,6 +764,27 @@ volumes:
       type: tmpfs
       device: tmpfs
       # Five artifacts are each capped below 10 MiB; 64 MiB leaves 14 MiB of write headroom.
+      o: uid=1000,gid=1000,mode=0700,size=64m
+  dast-news-active-token:
+    name: conecta_dast_news_active_token
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=1000,gid=1000,mode=0700,size=1m
+  dast-news-active-control:
+    name: conecta_dast_news_active_control
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=1000,gid=1000,mode=0700,size=1m
+  dast-news-active-output:
+    name: conecta_dast_news_active_output
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
       o: uid=1000,gid=1000,mode=0700,size=64m
 
 networks:
@@ -639,12 +815,28 @@ networks:
     name: conecta_dast_contract_collector_keycloak_network
     driver: bridge
     internal: true
+  dast-news-contract-collector:
+    name: conecta_dast_news_contract_collector_network
+    driver: bridge
+    internal: true
+  dast-news-contract-collector-keycloak:
+    name: conecta_dast_news_contract_collector_keycloak_network
+    driver: bridge
+    internal: true
   dast-api-gateway-preflight:
     name: conecta_dast_api_gateway_preflight_network
     driver: bridge
     internal: true
   dast-api-gateway-preflight-keycloak:
     name: conecta_dast_api_gateway_preflight_keycloak_network
+    driver: bridge
+    internal: true
+  dast-news-gateway-preflight:
+    name: conecta_dast_news_gateway_preflight_network
+    driver: bridge
+    internal: true
+  dast-news-gateway-preflight-keycloak:
+    name: conecta_dast_news_gateway_preflight_keycloak_network
     driver: bridge
     internal: true
   dast-scanner:
@@ -657,6 +849,18 @@ networks:
     internal: true
   dast-active-token-bridge:
     name: conecta_dast_active_token_bridge_network
+    driver: bridge
+    internal: true
+  dast-news-scanner:
+    name: conecta_dast_news_scanner_network
+    driver: bridge
+    internal: true
+  dast-news-active-token-keycloak:
+    name: conecta_dast_news_active_token_keycloak_network
+    driver: bridge
+    internal: true
+  dast-news-active-token-bridge:
+    name: conecta_dast_news_active_token_bridge_network
     driver: bridge
     internal: true
   clients-db-network:

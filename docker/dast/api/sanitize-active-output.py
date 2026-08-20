@@ -116,7 +116,8 @@ def publish_existing_artifacts(raw_directory: Path, report_directory: Path) -> l
 
 
 def main() -> int:
-    lifecycle = Path("/dast/reports/active-api-lifecycle.json")
+    news = len(sys.argv) == 4 and sys.argv[3] == "news"
+    lifecycle = Path("/dast/reports/news-active-api-lifecycle.json" if news else "/dast/reports/active-api-lifecycle.json")
     try:
         lifecycle_state = lifecycle.read_text(encoding="utf-8")
     except OSError as error:
@@ -125,10 +126,13 @@ def main() -> int:
         return 0
     if lifecycle_state != '{"scan":"started"}\n':
         raise SystemExit("Active-scan lifecycle receipt is invalid.")
-    if len(sys.argv) != 3:
+    if len(sys.argv) != (4 if news else 3):
         raise SystemExit("Expected RAM-only source and persistent report directories.")
     raw_directory = Path(sys.argv[1])
     report_directory = Path(sys.argv[2])
+    global ARTIFACTS
+    if news:
+        ARTIFACTS = tuple((source, "news-" + destination, required) for source, destination, required in ARTIFACTS)
     errors = publish_existing_artifacts(raw_directory, report_directory)
     if errors:
         raise SystemExit("Active-scan diagnostic capture incomplete: " + "; ".join(errors))

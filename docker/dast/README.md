@@ -211,6 +211,66 @@ DAST_API_READONLY_CONSENT=I_HAVE_FRESH_READONLY_DAST_AUTHORIZATION \
 
 ## Phase 5: separately consented authenticated active API pass
 
+## Phase 4.1: News summary contract preparation (no scan)
+
+This isolated phase is separate from the clients/products contract. It creates exactly one News
+operation: `GET /api/v1/news/descuentos/procesados/resumen?periodo=2099/12&seccionalId=900001`.
+The period and positive seccional identifier are synthetic and future-oriented; empty DAST data is
+expected and no fixtures are loaded. Files, cédulas, errors, previews, mutable discounts,
+processing, payments, reports, admin, actuator, and Eureka remain excluded.
+
+Keycloak bootstrap creates two new synthetic News-only clients and identities: the authorized account
+has exactly `CONSULTA`; a separate `CONSULTANT` account exists only for the negative proof. Neither
+reuses or changes the clients/products DAST identity or audience. Before Keycloak is contacted or a
+realm can be mutated, bootstrap rejects empty IDs/accounts, News-to-News collisions, and collisions
+with `DAST_API_CLIENT_ID` or `DAST_API_USERNAME`.
+
+The gateway does not expose an OpenAPI aggregation endpoint. Consequently, the News collector is
+explicitly an **offline contract exporter**, not scanner or gateway traffic: it alone may read the
+News service's documentation endpoint on a private two-member network, then emits a captured,
+hash-verified one-operation contract. The scanner and gateway preflight never join that network and
+can reach application traffic only through `api-gateway`. The exporter has no gateway or scanner
+route; its separate Keycloak route is limited to obtaining and cryptographically checking its
+synthetic token. It verifies RS256, canonical issuer, exact `CONSULTA`, and the immutable audience
+set `{news-service}`. **Any additional audience, including another service audience, blocks the
+phase**.
+
+```bash
+DAST_NEWS_READONLY_CONSENT=I_HAVE_FRESH_NEWS_READONLY_DAST_AUTHORIZATION \
+  docker compose --env-file docker/dast/.env -f docker/dast/docker-compose.yml \
+  --profile dast-news-contract-collector run --rm dast-news-contract-collector
+```
+
+The gateway-only preflight revalidates signature, issuer, audience, and exact roles. It first sends
+the fixed synthetic GET as `CONSULTANT` and requires HTTP 403 through gateway/News; only then does it
+send the same GET as `CONSULTA` and require HTTP 200. It remains 1 RPS and performs no other gateway
+request.
+
+```bash
+DAST_NEWS_READONLY_CONSENT=I_HAVE_FRESH_NEWS_READONLY_DAST_AUTHORIZATION \
+  docker compose --env-file docker/dast/.env -f docker/dast/docker-compose.yml \
+  --profile dast-news-gateway-preflight run --rm dast-news-gateway-preflight
+```
+
+`zap/news-active-api-scan.template.yaml` is an auditable, inert News-only plan: gateway-only,
+GET-only contract import, one thread, 1 RPS, Low strength, rules 6 and 40018, and no body/header/
+cookie/script vectors. Its dedicated pipeline is inert until **News-specific** guards pass: the
+News token runner validates the captured contract hash, immutable plan hash, exact role/audiences,
+and fresh `DAST_NEWS_ACTIVE_CONSENT`; it records a News-only consent/hash receipt and hands its token
+through a News-only tmpfs after ZAP proves run-bound readiness. News ZAP, 3×5xx monitor, output
+keeper, and sanitizer each use their own network/volumes/output names and never share a token,
+consent, output volume, or control volume with the clients/products pipeline. ZAP has only its
+gateway network and News token bridge; the monitor sees only ZAP's local API bridge; keeper and
+sanitizer have no network. The sanitizer publishes only prefixed sanitized News diagnostics.
+
+Do not execute the following without a separately recorded authorization. It is intentionally not
+run by any normal Compose profile:
+
+```bash
+DAST_NEWS_ACTIVE_CONSENT=I_HAVE_FRESH_NEWS_ACTIVE_DAST_AUTHORIZATION \
+  sh docker/dast/run-news-active-api-scan.sh
+```
+
 `zap/api-scan.disabled.yaml` remains the previous disabled general API plan. It is not changed or
 enabled by this pass. `zap/active-api-scan.template.yaml` is a separate, auditable active plan that
 is deliberately inert in version control: its OpenAPI and Active Scan jobs are disabled and its
