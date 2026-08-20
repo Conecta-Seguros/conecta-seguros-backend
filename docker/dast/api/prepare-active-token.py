@@ -30,7 +30,7 @@ RULE_IDS = (6, 40018)
 EXPECTED_AUDIENCE = "clients-service"
 # This is the reviewed, inert source plan. Any edit requires an explicit security review and
 # an update to this value; accepting a plan merely because it contains a few safe substrings is unsafe.
-APPROVED_PLAN_SHA256 = "7dd6e9909a36d74b9588d3f6451a803748767e8d0b6ed2bd53cefc9a7845e036"
+APPROVED_PLAN_SHA256 = "352d7f6c7eb29e223283f9ab40ff8bc15d74040cdf2487240375f5f91f802f07"
 ALLOWED_PATH_PREFIXES = (
     "/api/v1/clients/aseguradoras", "/api/v1/clients/departamentos", "/api/v1/clients/juzgados",
     "/api/v1/clients/municipios", "/api/v1/clients/sedes", "/api/v1/clients/seccionales",
@@ -125,7 +125,7 @@ def validated_plan() -> tuple[str, str]:
     # Retain explicit assertions so the approved security contract remains obvious in this gate.
     required = (
         "name: conecta-dast-active-gateway", "context: conecta-dast-active-gateway",
-        "targetUrl: http://api-gateway:8080", "url: http://api-gateway:8080/api/v1/",
+        "targetUrl: http://api-gateway:8080", "This fresh ZAP session populates it only through the eligible OpenAPI import",
         "delayInMs: 1000", "threadPerHost: 1", "defaultStrength: Low", "addQueryParam: false",
         "enabled: false # ACTIVE_CONSENT_REQUIRED", "postData:", "httpHeaders:", "cookieData:",
     )

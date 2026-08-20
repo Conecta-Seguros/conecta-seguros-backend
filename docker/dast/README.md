@@ -244,6 +244,11 @@ DoS, RCE, brute-force behavior, and non-GET/HEAD operations remain out of scope.
 policies/renewals/schedulers, files, discounts, admin, actuator, and Eureka remain excluded twice:
 by generated contract and by the ZAP context.
 
+The activeScan job deliberately has no collection-level `url`. In the Automation Framework this
+selects all current URLs in its context. The fresh ZAP session has no spider or replay job and the
+eligible OpenAPI import is its only URL producer, so this resolves to the exact 40 approved
+GET/HEAD imported operations rather than the non-imported `/api/v1/` collection URL.
+
 The offline sanitizer is defense in depth, not a guarantee for arbitrary ZAP templates. It redacts
 Authorization/Bearer/JWT material, `X-Api-Key`, cookies, token/password/`secret` fields and common
 PII patterns. It accepts five artifacts, each strictly below **10 MiB**, for a **50 MiB** aggregate

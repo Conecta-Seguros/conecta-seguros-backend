@@ -75,6 +75,20 @@ def assert_plan_rejected(mutated: str) -> None:
             module.PLAN_PATH = original_path
 
 
+def active_scan_coverage(plan: dict, imported_operations: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    """Model the reviewed AF target semantics without starting ZAP."""
+    active_jobs = [job for job in plan["jobs"] if job.get("type") == "activeScan"]
+    assert len(active_jobs) == 1
+    parameters = active_jobs[0]["parameters"]
+    target = parameters.get("url")
+    if target is None:
+        # ZAP AF scans every current URL in the selected context when url is omitted.
+        return imported_operations
+    covered_operations = {operation for operation in imported_operations if operation[1] == target}
+    assert covered_operations, "activeScan target is not an imported contract URL"
+    return covered_operations
+
+
 def jwt(claims: dict) -> str:
     encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
     return f"header.{encoded}.signature"
@@ -354,6 +368,35 @@ module.PLAN_PATH = ROOT / "zap" / "active-api-scan.template.yaml"
 plan_hash, scope_hash = module.validated_plan()
 assert len(plan_hash) == len(scope_hash) == 64
 approved_plan = module.PLAN_PATH.read_text(encoding="utf-8")
+approved_plan_document = yaml.safe_load(approved_plan)
+safe_contract = json.loads(safe)
+imported_operations = {
+    (method.upper(), f"http://api-gateway:8080{path}")
+    for path, path_item in safe_contract["paths"].items()
+    for method in path_item
+}
+assert len(imported_operations) == module.EXPECTED_OPERATIONS
+openapi_job = next(job for job in approved_plan_document["jobs"] if job.get("type") == "openapi")
+active_scan_job = next(job for job in approved_plan_document["jobs"] if job.get("type") == "activeScan")
+assert approved_plan_document["jobs"].index(openapi_job) < approved_plan_document["jobs"].index(active_scan_job)
+assert openapi_job["parameters"]["context"] == active_scan_job["parameters"]["context"]
+assert active_scan_coverage(approved_plan_document, imported_operations) == imported_operations
+assert all("url" not in job["parameters"] for job in approved_plan_document["jobs"] if job.get("type") == "activeScan")
+
+# A collection URL is not an imported OpenAPI operation URL and must never become an active target.
+invalid_target_plan = yaml.safe_load(approved_plan)
+next(job for job in invalid_target_plan["jobs"] if job.get("type") == "activeScan")["parameters"]["url"] = "http://api-gateway:8080/api/v1/"
+try:
+    active_scan_coverage(invalid_target_plan, imported_operations)
+except AssertionError as error:
+    assert str(error) == "activeScan target is not an imported contract URL"
+else:
+    raise AssertionError("non-imported collection URL was accepted as an active target")
+
+single_operation_plan = yaml.safe_load(approved_plan)
+next(job for job in single_operation_plan["jobs"] if job.get("type") == "activeScan")["parameters"]["url"] = next(iter(imported_operations))[1]
+assert active_scan_coverage(single_operation_plan, imported_operations) < imported_operations
+
 for needle, replacement in (
     ("api-gateway:8080", "other-target:8080"),  # target/context family
     ("conecta-dast-active-gateway", "other-context"),

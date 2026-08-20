@@ -92,7 +92,9 @@ jobs:
   - type: activeScan
     parameters:
       context: conecta-dast-active-gateway
-      url: http://api-gateway:8080/api/v1/
+      # With no url, the Automation Framework scans all current URLs in this context.
+      # This fresh ZAP session populates it only through the eligible OpenAPI import,
+      # so the active target set is exactly the approved imported operations.
       policy: Conecta low-risk query-path only
       defaultStrength: Low
       defaultThreshold: "Off"
