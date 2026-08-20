@@ -32,12 +32,15 @@ cleanup_token() {
   marker_matches_run "$scanner_consumed" || printf '%s\n' "$run_id" > "$scanner_cancelled"
 }
 trap cleanup_token EXIT INT TERM
+# Announce this run before checking producer readiness. The producer holds no
+# credential while it waits for this run-bound marker, so this prevents a slow
+# Compose start from expiring its readiness state before ZAP is scheduled.
+printf '%s\n' "$run_id" > "$scanner_waiting"
 for _ in $(seq 1 30); do
   marker_matches_run "$runner_ready" && break
   sleep 1
 done
 marker_matches_run "$runner_ready" || { printf '%s\n' "Refusing active scan: authorized token runner is unavailable." >&2; exit 65; }
-printf '%s\n' "$run_id" > "$scanner_waiting"
 for _ in $(seq 1 30); do
   [ -s "$token_file" ] && break
   sleep 1

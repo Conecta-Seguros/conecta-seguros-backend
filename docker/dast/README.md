@@ -261,9 +261,10 @@ DAST_ACTIVE_CONSENT=I_HAVE_FRESH_ACTIVE_DAST_AUTHORIZATION \
 ```
 
 The deterministic runner first validates the contract and starts the isolated producer, then starts
-ZAP and its monitor without `--abort-on-container-exit`. The producer requests and publishes a token
-only after ZAP proves it is waiting for that exact run, and waits for ZAP's consumption receipt before
-cleaning lifecycle files. ZAP's exit status is returned even if sanitization has an independent
+ZAP and its monitor without `--abort-on-container-exit`. ZAP first publishes its run-bound waiting
+marker; the credential-free producer keeps its readiness marker until wrapper cleanup, then requests
+and publishes a token only after that proof. It waits for ZAP's consumption receipt before cleaning
+lifecycle files. ZAP's exit status is returned even if sanitization has an independent
 failure. Before token acquisition it writes ignored `reports/active-consent-receipt.json`, recording local-operator
 authorization verification, UTC timestamp, gateway target, source/merged-contract hashes, plan and
 scope hashes, and rule IDs. It fails closed if the consent, contracts, plan, scope, or rule IDs do

@@ -276,13 +276,10 @@ def main() -> int:
     remove_token_flow_artifacts()
     write_lifecycle(RUNNER_READY_PATH, run_id)
     # Do not acquire a credential until the scanner has proved it is alive and bound to this run.
-    for _ in range(60):
-        if matching_lifecycle(SCANNER_WAITING_PATH, run_id):
-            break
+    # This state is credential-free. Keep it until wrapper cleanup rather than
+    # making ZAP startup race an arbitrary producer timeout.
+    while not matching_lifecycle(SCANNER_WAITING_PATH, run_id):
         time.sleep(1)
-    else:
-        remove_token_flow_artifacts()
-        raise GuardrailError("Authorized scanner did not request the ephemeral token.")
     write_ephemeral_approval("eligible-contract.sha256", contract_hash)
     write_ephemeral_approval("active-plan.sha256", plan_hash)
     token = obtain_token()

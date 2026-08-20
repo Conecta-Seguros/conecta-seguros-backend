@@ -179,6 +179,7 @@ def runner_status(scan_status: int, sanitizer_status: int) -> subprocess.Complet
 compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
 scanner_script = (ROOT / "zap" / "run-active-api.sh").read_text(encoding="utf-8")
 assert scanner_script.count('marker_matches_run "$runner_ready"') == 2
+assert scanner_script.index('printf \'%s\\n\' "$run_id" > "$scanner_waiting"') < scanner_script.index('marker_matches_run "$runner_ready" && break')
 assert 'marker_matches_run "$scanner_consumed" || printf' in scanner_script
 assert "grep -E" not in scanner_script
 assert 'zap.sh -cmd -autorun "$plan" >"$output_dir/zap-stdout.log" 2>"$output_dir/zap-stderr.log"' in scanner_script
@@ -370,6 +371,10 @@ for needle, replacement in (
     ("addQueryParam: false", "addQueryParam: true"),
 ):
     assert_plan_rejected(approved_plan.replace(needle, replacement, 1))
+
+producer_source = MODULE_PATH.read_text(encoding="utf-8")
+assert "while not matching_lifecycle(SCANNER_WAITING_PATH, run_id):" in producer_source
+assert "Authorized scanner did not request the ephemeral token." not in producer_source
 
 unsafe_output = """Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature
 {"password":"correct-horse-battery-staple","access_token":"secret-token"}
