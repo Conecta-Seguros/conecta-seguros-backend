@@ -688,7 +688,7 @@ services:
     volumes: [./zap:/zap/wrk:ro, ./reports/news-api-contract:/zap/contracts/news-api-contract:ro, ./reports:/zap/reports, dast-news-active-output:/zap/output, dast-news-active-token:/dast/token, dast-news-active-control:/dast/control:ro]
     networks: [dast-news-scanner, dast-news-active-token-bridge]
     read_only: true
-    tmpfs: [/tmp:mode=1777,uid=0,gid=0, /home/zap/.ZAP:mode=0700,uid=1000,gid=1000]
+    tmpfs: ["/tmp:mode=1777,uid=0,gid=0", "/home/zap/.ZAP:mode=0700,uid=1000,gid=1000"]
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     restart: "no"
