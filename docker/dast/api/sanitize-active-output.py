@@ -82,11 +82,24 @@ ARTIFACTS = (
     ("active-api-report.html", "active-api-report.html", False),
 )
 
+NEWS_ARTIFACTS = tuple(
+    (
+        "news-active-api-report.html" if source == "active-api-report.html" else source,
+        "news-" + destination,
+        required,
+    )
+    for source, destination, required in ARTIFACTS
+)
 
-def publish_existing_artifacts(raw_directory: Path, report_directory: Path) -> list[str]:
+
+def publish_existing_artifacts(
+    raw_directory: Path,
+    report_directory: Path,
+    artifacts: tuple[tuple[str, str, bool], ...] = ARTIFACTS,
+) -> list[str]:
     existing: list[tuple[Path, Path]] = []
     errors: list[str] = []
-    for source_name, destination_name, required in ARTIFACTS:
+    for source_name, destination_name, required in artifacts:
         source = raw_directory / source_name
         if not source.exists():
             if required:
@@ -130,10 +143,7 @@ def main() -> int:
         raise SystemExit("Expected RAM-only source and persistent report directories.")
     raw_directory = Path(sys.argv[1])
     report_directory = Path(sys.argv[2])
-    global ARTIFACTS
-    if news:
-        ARTIFACTS = tuple((source, "news-" + destination, required) for source, destination, required in ARTIFACTS)
-    errors = publish_existing_artifacts(raw_directory, report_directory)
+    errors = publish_existing_artifacts(raw_directory, report_directory, NEWS_ARTIFACTS if news else ARTIFACTS)
     if errors:
         raise SystemExit("Active-scan diagnostic capture incomplete: " + "; ".join(errors))
     return 0

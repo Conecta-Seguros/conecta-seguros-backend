@@ -4,6 +4,7 @@
 from pathlib import Path
 import yaml
 import runpy
+import tempfile
 from decimal import Decimal
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +33,32 @@ assert "I_HAVE_FRESH_NEWS_ACTIVE_DAST_AUTHORIZATION" in active_runner
 assert "APPROVED_PLAN_SHA256" in active_runner and "validate_contract" in active_runner
 assert "expected_audiences=validator[\"NEWS_REQUIRED_AUDIENCES\"]" in active_runner
 assert "scanner.waiting" in active_runner and "scanner.consumed" in active_runner
+assert plan["jobs"][-1]["parameters"]["reportFile"] == "news-active-api-report.html"
+
+sanitizer = runpy.run_path(str(ROOT / "api" / "sanitize-active-output.py"))
+assert sanitizer["ARTIFACTS"][-1] == ("active-api-report.html", "active-api-report.html", False)
+assert sanitizer["NEWS_ARTIFACTS"][-1] == ("news-active-api-report.html", "news-active-api-report.html", False)
+with tempfile.TemporaryDirectory() as directory:
+    temporary_root = Path(directory)
+    raw_directory = temporary_root / "raw"
+    report_directory = temporary_root / "reports"
+    raw_directory.mkdir()
+    report_directory.mkdir()
+    for source_name, _, required in sanitizer["NEWS_ARTIFACTS"]:
+        if required:
+            (raw_directory / source_name).write_text("safe diagnostic", encoding="utf-8")
+    (raw_directory / "news-active-api-report.html").write_text(
+        "<html>Bearer secret-token customer@example.test</html>", encoding="utf-8"
+    )
+    errors = sanitizer["publish_existing_artifacts"](
+        raw_directory, report_directory, sanitizer["NEWS_ARTIFACTS"]
+    )
+    assert not errors
+    published_report = report_directory / "news-active-api-report.html"
+    assert published_report.exists()
+    assert "secret-token" not in published_report.read_text(encoding="utf-8")
+    assert "customer@example.test" not in published_report.read_text(encoding="utf-8")
+    assert not (report_directory / "active-api-report.html").exists()
 
 context = plan["env"]["contexts"][0]
 assert context["urls"] == ["http://api-gateway:8080"]
