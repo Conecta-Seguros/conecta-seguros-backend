@@ -925,15 +925,24 @@ volumes:
   dast-payments-active-token:
     name: conecta_dast_payments_active_token
     driver: local
-    driver_opts: {type: tmpfs, device: tmpfs, o: uid=1000,gid=1000,mode=0700,size=1m}
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=1000,gid=1000,mode=0700,size=1m
   dast-payments-active-control:
     name: conecta_dast_payments_active_control
     driver: local
-    driver_opts: {type: tmpfs, device: tmpfs, o: uid=1000,gid=1000,mode=0700,size=1m}
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=1000,gid=1000,mode=0700,size=1m
   dast-payments-active-output:
     name: conecta_dast_payments_active_output
     driver: local
-    driver_opts: {type: tmpfs, device: tmpfs, o: uid=1000,gid=1000,mode=0700,size=64m}
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=1000,gid=1000,mode=0700,size=64m
 
 networks:
   dast:
