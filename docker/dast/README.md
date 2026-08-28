@@ -211,6 +211,54 @@ DAST_API_READONLY_CONSENT=I_HAVE_FRESH_READONLY_DAST_AUTHORIZATION \
 
 ## Phase 5: separately consented authenticated active API pass
 
+## Phase 4.2: Payments search contract preparation (no scan)
+
+This isolated contract is exactly `GET /api/v1/payments/pagos/search?page=0&size=10&sortBy=fechaPago&sortDirection=DESC&activo=true`.
+Bootstrap creates separate synthetic identities and clients with the exact `PAGOS_CONSULTA` role and
+`payments-service` audience; a separate nonfinancial `CONSULTANT` identity is used only to require
+403 before the authorized 200 proof. Before it waits for, authenticates to, or mutates Keycloak, it
+rejects empty Payments IDs/accounts, Payments-to-Payments collisions, and reuse of general DAST API
+or News IDs/accounts. The collector is offline and non-scanning. The preflight reaches only Keycloak
+and the gateway, at 1 RPS, and never calls a service directly.
+
+```bash
+DAST_PAYMENTS_READONLY_CONSENT=I_HAVE_FRESH_PAYMENTS_READONLY_DAST_AUTHORIZATION \
+  docker compose --env-file docker/dast/.env -f docker/dast/docker-compose.yml \
+  --profile dast-payments-contract-collector run --rm dast-payments-contract-collector
+```
+
+The gateway-only preflight validates the SHA-256 receipt, exact server
+`http://api-gateway:8080`, exactly one `GET`, exact path, and every required fixed query value
+before it requests either gateway probe. It cryptographically verifies canonical issuer, signature,
+the immutable audience set `{payments-service}`, and exact roles: `CONSULTANT` must receive 403,
+then `PAGOS_CONSULTA` must receive 200. Every Keycloak and gateway request is limited to 1 RPS;
+the helper has no direct Payments-service route.
+
+```bash
+DAST_PAYMENTS_READONLY_CONSENT=I_HAVE_FRESH_PAYMENTS_READONLY_DAST_AUTHORIZATION \
+  docker compose --env-file docker/dast/.env -f docker/dast/docker-compose.yml \
+  --profile dast-payments-gateway-preflight run --rm dast-payments-gateway-preflight
+```
+
+`zap/payments-active-api-scan.template.yaml` is an auditable, inert Payments-only plan. Its sole
+include is the fixed search GET; a narrow negative-lookahead exclusion removes every other Payments
+route but cannot match that included URL. The offline regression test proves this explicitly. The
+plan has one thread, 1 RPS, Low strength, rules 6/40018 only, a three-alert-per-rule maximum, and no
+body/header/cookie/script, added-query, mutation, or prohibited vectors.
+
+The dedicated Payments active pipeline has fresh Payments-only consent and run ID, immutable
+contract/plan hash receipt, a cryptographically validated exact-role/audience token producer, a
+Payments-only tmpfs token bridge, gateway-only scanner, 3x5xx monitor, RAM-only output keeper,
+networkless sanitizer, and cleanup. It shares no credential, consent, token/control/output volume,
+report filename, or service profile with general or News pipelines.
+
+Do not execute the following without separately recorded authorization:
+
+```bash
+DAST_PAYMENTS_ACTIVE_CONSENT=I_HAVE_FRESH_PAYMENTS_ACTIVE_DAST_AUTHORIZATION \
+  sh docker/dast/run-payments-active-api-scan.sh
+```
+
 ## Phase 4.1: News summary contract preparation (no scan)
 
 This isolated phase is separate from the clients/products contract. It creates exactly one News

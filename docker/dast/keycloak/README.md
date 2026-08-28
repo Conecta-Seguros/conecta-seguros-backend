@@ -48,8 +48,12 @@ header family and its source is trusted. See
    the realm role named by `DAST_API_REALM_ROLE`. On every run it revokes every direct realm-role
    mapping, assigns the configured role, and fails unless the effective realm-role set is exactly
    that one role. The bootstrap supplies a fixed `.invalid` email and synthetic name because
-   Keycloak's default user profile requires those fields for a direct grant; it does not send email
-   or create external identities.
+    Keycloak's default user profile requires those fields for a direct grant; it does not send email
+    or create external identities.
+6. Dedicated Payments direct-grant clients and synthetic users for `PAGOS_CONSULTA` and the
+   nonfinancial `CONSULTANT` negative proof. Before any Keycloak wait, authentication, or mutation,
+   bootstrap rejects empty Payments client IDs/usernames, collisions between the two Payments
+   identities, and collisions with general DAST API or either News identity.
 
 All passwords, client secrets, and `DAST_REALM_MANAGEMENT_TOKEN` must be generated locally with
 `openssl rand -hex 32`. Do not use production administrative credentials: `KEYCLOAK_ADMIN_*` is a

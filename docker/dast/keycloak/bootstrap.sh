@@ -79,6 +79,28 @@ validate_news_identity_isolation() {
   done
 }
 
+# This is deliberately evaluated before waiting for, authenticating to, or mutating Keycloak.
+# Payments identities must not turn an existing general or News DAST principal into a Payments one.
+validate_payments_identity_isolation() {
+  for value in "$DAST_PAYMENTS_CLIENT_ID" "$DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID" \
+    "$DAST_PAYMENTS_USERNAME" "$DAST_PAYMENTS_NONFINANCIAL_USERNAME"; do
+    [ -n "$value" ] || { printf '%s\n' "Payments DAST client IDs and usernames must be nonempty." >&2; exit 1; }
+  done
+
+  [ "$DAST_PAYMENTS_CLIENT_ID" != "$DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID" ] || { printf '%s\n' "Payments DAST client IDs must be pairwise distinct." >&2; exit 1; }
+  [ "$DAST_PAYMENTS_USERNAME" != "$DAST_PAYMENTS_NONFINANCIAL_USERNAME" ] || { printf '%s\n' "Payments DAST usernames must be pairwise distinct." >&2; exit 1; }
+  for payments_client in "$DAST_PAYMENTS_CLIENT_ID" "$DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID"; do
+    for existing_client in "$DAST_API_CLIENT_ID" "$DAST_NEWS_CLIENT_ID" "$DAST_NEWS_CONSULTANT_CLIENT_ID"; do
+      [ "$payments_client" != "$existing_client" ] || { printf '%s\n' "Payments DAST client IDs must not collide with general or News DAST client IDs." >&2; exit 1; }
+    done
+  done
+  for payments_username in "$DAST_PAYMENTS_USERNAME" "$DAST_PAYMENTS_NONFINANCIAL_USERNAME"; do
+    for existing_username in "$DAST_API_USERNAME" "$DAST_NEWS_USERNAME" "$DAST_NEWS_CONSULTANT_USERNAME"; do
+      [ "$payments_username" != "$existing_username" ] || { printf '%s\n' "Payments DAST usernames must not collide with general or News DAST usernames." >&2; exit 1; }
+    done
+  done
+}
+
 kcadm() {
   "$KCADM" "$@" --config "$KCADM_CONFIG"
 }
@@ -93,8 +115,10 @@ for variable in \
   KEYCLOAK_CLIENT_ID KEYCLOAK_CLIENT_SECRET CLIENTS_SERVICE_INTERNAL_CLIENT_SECRET \
    DAST_API_CLIENT_ID DAST_API_CLIENT_SECRET DAST_API_USERNAME DAST_API_PASSWORD \
    DAST_API_REALM_ROLE DAST_NEWS_CLIENT_ID DAST_NEWS_CLIENT_SECRET DAST_NEWS_USERNAME \
-   DAST_NEWS_PASSWORD DAST_NEWS_CONSULTANT_CLIENT_ID DAST_NEWS_CONSULTANT_CLIENT_SECRET \
-   DAST_NEWS_CONSULTANT_USERNAME DAST_NEWS_CONSULTANT_PASSWORD DAST_GATEWAY_PORT DAST_REALM_MANAGEMENT_TOKEN \
+    DAST_NEWS_PASSWORD DAST_NEWS_CONSULTANT_CLIENT_ID DAST_NEWS_CONSULTANT_CLIENT_SECRET \
+    DAST_NEWS_CONSULTANT_USERNAME DAST_NEWS_CONSULTANT_PASSWORD DAST_GATEWAY_PORT DAST_REALM_MANAGEMENT_TOKEN \
+    DAST_PAYMENTS_CLIENT_ID DAST_PAYMENTS_CLIENT_SECRET DAST_PAYMENTS_USERNAME DAST_PAYMENTS_PASSWORD \
+    DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID DAST_PAYMENTS_NONFINANCIAL_CLIENT_SECRET DAST_PAYMENTS_NONFINANCIAL_USERNAME DAST_PAYMENTS_NONFINANCIAL_PASSWORD \
   KEYCLOAK_HEALTH_HOST KEYCLOAK_HEALTH_PORT
 do
   require_value "$variable"
@@ -104,6 +128,7 @@ validate_dast_realm
 validate_management_token
 validate_dast_role
 validate_news_identity_isolation
+validate_payments_identity_isolation
 
 attempt=1
 until keycloak_is_ready >/dev/null 2>&1
@@ -257,6 +282,19 @@ ensure_exact_user_role() {
 
 ensure_exact_user_role "$DAST_NEWS_USERNAME" "$DAST_NEWS_PASSWORD" CONSULTA "dast-news-consulta@dast.invalid"
 ensure_exact_user_role "$DAST_NEWS_CONSULTANT_USERNAME" "$DAST_NEWS_CONSULTANT_PASSWORD" CONSULTANT "dast-news-consultant@dast.invalid"
+
+# Payments receives its own identities and exact audience; never reuse the general or News accounts.
+ensure_client "$DAST_PAYMENTS_CLIENT_ID" "$DAST_PAYMENTS_CLIENT_SECRET" \
+  "standardFlowEnabled=false directAccessGrantsEnabled=true serviceAccountsEnabled=false"
+ensure_client "$DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID" "$DAST_PAYMENTS_NONFINANCIAL_CLIENT_SECRET" \
+  "standardFlowEnabled=false directAccessGrantsEnabled=true serviceAccountsEnabled=false"
+ensure_audience_mapper "$DAST_PAYMENTS_CLIENT_ID" payments-service
+ensure_audience_mapper "$DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID" payments-service
+if ! kcadm get "roles/PAGOS_CONSULTA" -r "$KEYCLOAK_REALM" >/dev/null 2>&1; then
+  kcadm create roles -r "$KEYCLOAK_REALM" -s "name=PAGOS_CONSULTA" >/dev/null
+fi
+ensure_exact_user_role "$DAST_PAYMENTS_USERNAME" "$DAST_PAYMENTS_PASSWORD" PAGOS_CONSULTA "dast-payments-consulta@dast.invalid"
+ensure_exact_user_role "$DAST_PAYMENTS_NONFINANCIAL_USERNAME" "$DAST_PAYMENTS_NONFINANCIAL_PASSWORD" CONSULTANT "dast-payments-nonfinancial@dast.invalid"
 
 user_id=$(kcadm get users -r "$KEYCLOAK_REALM" -q "username=$DAST_API_USERNAME" --fields id \
   | tr -d '\n' \

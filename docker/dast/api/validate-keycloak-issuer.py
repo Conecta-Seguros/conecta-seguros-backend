@@ -21,6 +21,8 @@ REQUIRED_AUDIENCE = "clients-service"
 # The dedicated News direct-grant client emits only its configured service audience.
 # Accept exactly that audience; any additional service audience blocks the phase.
 NEWS_REQUIRED_AUDIENCES = frozenset({"news-service"})
+# The dedicated Payments direct-grant client emits only its configured service audience.
+PAYMENTS_REQUIRED_AUDIENCES = frozenset({"payments-service"})
 CLOCK_SKEW_SECONDS = 60
 # Keycloak's local realm signs access tokens with RSA. Restricting this proof to RS256
 # prevents algorithm confusion and makes the accepted cryptographic policy explicit.

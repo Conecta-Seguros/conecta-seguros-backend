@@ -152,6 +152,8 @@ services:
       dast-news-gateway-preflight-keycloak: {}
       dast-active-token-keycloak: {}
       dast-news-active-token-keycloak: {}
+      dast-payments-active-token-keycloak: {}
+      dast-payments-gateway-preflight-keycloak: {}
       keycloak-db-network: {}
     healthcheck:
       test: ["CMD-SHELL", "bash -c \"{ printf 'HEAD /health/ready HTTP/1.0\\r\\n\\r\\n' >&0; grep 'HTTP/1.0 200'; } 0<>/dev/tcp/localhost/9000\""]
@@ -187,6 +189,14 @@ services:
       DAST_NEWS_CONSULTANT_CLIENT_SECRET: ${DAST_NEWS_CONSULTANT_CLIENT_SECRET:?Set DAST_NEWS_CONSULTANT_CLIENT_SECRET in docker/dast/.env}
       DAST_NEWS_CONSULTANT_USERNAME: ${DAST_NEWS_CONSULTANT_USERNAME:?Set DAST_NEWS_CONSULTANT_USERNAME in docker/dast/.env}
       DAST_NEWS_CONSULTANT_PASSWORD: ${DAST_NEWS_CONSULTANT_PASSWORD:?Set DAST_NEWS_CONSULTANT_PASSWORD in docker/dast/.env}
+      DAST_PAYMENTS_CLIENT_ID: ${DAST_PAYMENTS_CLIENT_ID:?Set DAST_PAYMENTS_CLIENT_ID in docker/dast/.env}
+      DAST_PAYMENTS_CLIENT_SECRET: ${DAST_PAYMENTS_CLIENT_SECRET:?Set DAST_PAYMENTS_CLIENT_SECRET in docker/dast/.env}
+      DAST_PAYMENTS_USERNAME: ${DAST_PAYMENTS_USERNAME:?Set DAST_PAYMENTS_USERNAME in docker/dast/.env}
+      DAST_PAYMENTS_PASSWORD: ${DAST_PAYMENTS_PASSWORD:?Set DAST_PAYMENTS_PASSWORD in docker/dast/.env}
+      DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID: ${DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID:?Set DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID in docker/dast/.env}
+      DAST_PAYMENTS_NONFINANCIAL_CLIENT_SECRET: ${DAST_PAYMENTS_NONFINANCIAL_CLIENT_SECRET:?Set DAST_PAYMENTS_NONFINANCIAL_CLIENT_SECRET in docker/dast/.env}
+      DAST_PAYMENTS_NONFINANCIAL_USERNAME: ${DAST_PAYMENTS_NONFINANCIAL_USERNAME:?Set DAST_PAYMENTS_NONFINANCIAL_USERNAME in docker/dast/.env}
+      DAST_PAYMENTS_NONFINANCIAL_PASSWORD: ${DAST_PAYMENTS_NONFINANCIAL_PASSWORD:?Set DAST_PAYMENTS_NONFINANCIAL_PASSWORD in docker/dast/.env}
       DAST_GATEWAY_PORT: ${DAST_GATEWAY_PORT:-18080}
     depends_on:
       keycloak:
@@ -391,7 +401,7 @@ services:
       keycloak-proxy: {condition: service_healthy}
     ports:
       - "127.0.0.1:${DAST_GATEWAY_PORT:-18080}:8080"
-    networks: [dast, dast-ingress, dast-api-gateway-preflight, dast-news-gateway-preflight, dast-scanner, dast-news-scanner]
+    networks: [dast, dast-ingress, dast-api-gateway-preflight, dast-news-gateway-preflight, dast-payments-gateway-preflight, dast-scanner, dast-news-scanner, dast-payments-scanner]
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8080/actuator/health/liveness"]
       interval: 15s
@@ -525,6 +535,47 @@ services:
     depends_on: {api-gateway: {condition: service_healthy}}
     volumes: [./api:/dast/api:ro, ./reports:/dast/reports:ro]
     networks: [dast-news-gateway-preflight, dast-news-gateway-preflight-keycloak]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-payments-contract-collector:
+    # Offline one-operation exporter; it has no gateway, scanner, service, or Keycloak network.
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-payments-contract-collector]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/prepare-payments-readonly-contract.py"]
+    environment: {DAST_PAYMENTS_READONLY_CONSENT: "${DAST_PAYMENTS_READONLY_CONSENT:-}"}
+    volumes: [./api:/dast/api:ro, ./reports:/dast/reports]
+    network_mode: none
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-payments-gateway-preflight:
+    # The only Payments proof route is Keycloak then the gateway; no direct service connectivity.
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-payments-gateway-preflight]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/validate-payments-gateway-contract.py"]
+    environment:
+      DAST_PAYMENTS_READONLY_CONSENT: ${DAST_PAYMENTS_READONLY_CONSENT:-}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:?Set KEYCLOAK_REALM in docker/dast/.env}
+      DAST_PAYMENTS_CLIENT_ID: ${DAST_PAYMENTS_CLIENT_ID:?Set DAST_PAYMENTS_CLIENT_ID in docker/dast/.env}
+      DAST_PAYMENTS_CLIENT_SECRET: ${DAST_PAYMENTS_CLIENT_SECRET:?Set DAST_PAYMENTS_CLIENT_SECRET in docker/dast/.env}
+      DAST_PAYMENTS_USERNAME: ${DAST_PAYMENTS_USERNAME:?Set DAST_PAYMENTS_USERNAME in docker/dast/.env}
+      DAST_PAYMENTS_PASSWORD: ${DAST_PAYMENTS_PASSWORD:?Set DAST_PAYMENTS_PASSWORD in docker/dast/.env}
+      DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID: ${DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID:?Set DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID in docker/dast/.env}
+      DAST_PAYMENTS_NONFINANCIAL_CLIENT_SECRET: ${DAST_PAYMENTS_NONFINANCIAL_CLIENT_SECRET:?Set DAST_PAYMENTS_NONFINANCIAL_CLIENT_SECRET in docker/dast/.env}
+      DAST_PAYMENTS_NONFINANCIAL_USERNAME: ${DAST_PAYMENTS_NONFINANCIAL_USERNAME:?Set DAST_PAYMENTS_NONFINANCIAL_USERNAME in docker/dast/.env}
+      DAST_PAYMENTS_NONFINANCIAL_PASSWORD: ${DAST_PAYMENTS_NONFINANCIAL_PASSWORD:?Set DAST_PAYMENTS_NONFINANCIAL_PASSWORD in docker/dast/.env}
+    depends_on: {api-gateway: {condition: service_healthy}}
+    volumes: [./api:/dast/api:ro, ./reports:/dast/reports:ro]
+    networks: [dast-payments-gateway-preflight, dast-payments-gateway-preflight-keycloak]
     read_only: true
     tmpfs: [/tmp]
     security_opt: [no-new-privileges:true]
@@ -736,6 +787,91 @@ services:
     cap_drop: [ALL]
     restart: "no"
 
+  dast-payments-active-token-runner:
+    # The Payments-only producer is the sole Payments active component with a Keycloak route.
+    image: conecta-dast-keycloak-jwt-validator:python3.13.15-openssl3.5.7-r0
+    pull_policy: build
+    build: {context: ./api, dockerfile: Dockerfile.jwt-validator}
+    profiles: [dast-payments-active-token]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/prepare-payments-active-token.py"]
+    environment:
+      DAST_PAYMENTS_ACTIVE_CONSENT: ${DAST_PAYMENTS_ACTIVE_CONSENT:-}
+      DAST_PAYMENTS_ACTIVE_RUN_ID: ${DAST_PAYMENTS_ACTIVE_RUN_ID:-}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:?Set KEYCLOAK_REALM in docker/dast/.env}
+      DAST_PAYMENTS_CLIENT_ID: ${DAST_PAYMENTS_CLIENT_ID:?Set DAST_PAYMENTS_CLIENT_ID in docker/dast/.env}
+      DAST_PAYMENTS_CLIENT_SECRET: ${DAST_PAYMENTS_CLIENT_SECRET:?Set DAST_PAYMENTS_CLIENT_SECRET in docker/dast/.env}
+      DAST_PAYMENTS_USERNAME: ${DAST_PAYMENTS_USERNAME:?Set DAST_PAYMENTS_USERNAME in docker/dast/.env}
+      DAST_PAYMENTS_PASSWORD: ${DAST_PAYMENTS_PASSWORD:?Set DAST_PAYMENTS_PASSWORD in docker/dast/.env}
+    depends_on: {keycloak: {condition: service_healthy}}
+    volumes: [./api:/dast/api:ro, ./reports:/dast/reports, ./zap/payments-active-api-scan.template.yaml:/dast/zap/payments-active-api-scan.template.yaml:ro, dast-payments-active-token:/dast/token]
+    networks: [dast-payments-active-token-keycloak]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  zap-payments-active:
+    # Payments ZAP reaches only the gateway and its dedicated token/monitor bridge.
+    image: ghcr.io/zaproxy/zaproxy@sha256:781a2bdaea47324e7bab583e2263f21d257b0aee61ed51521a5be45f5f5081ef
+    profiles: [dast-payments-active-api]
+    user: "1000:1000"
+    entrypoint: ["/bin/sh", "/zap/wrk/run-payments-active-api.sh"]
+    environment:
+      DAST_PAYMENTS_ACTIVE_CONSENT: ${DAST_PAYMENTS_ACTIVE_CONSENT:-}
+      DAST_PAYMENTS_ACTIVE_RUN_ID: ${DAST_PAYMENTS_ACTIVE_RUN_ID:-}
+      JAVA_TOOL_OPTIONS: -Djava.util.prefs.userRoot=/home/zap/.ZAP
+    depends_on: {api-gateway: {condition: service_healthy}, dast-payments-active-output-keeper: {condition: service_started}}
+    volumes: [./zap:/zap/wrk:ro, ./reports/payments-api-contract:/zap/contracts/payments-api-contract:ro, ./reports:/zap/reports, dast-payments-active-output:/zap/output, dast-payments-active-token:/dast/token, dast-payments-active-control:/dast/control:ro]
+    networks: [dast-payments-scanner, dast-payments-active-token-bridge]
+    read_only: true
+    tmpfs: ["/tmp:mode=1777,uid=0,gid=0", "/home/zap/.ZAP:mode=0700,uid=1000,gid=1000"]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-payments-active-output-keeper:
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-payments-active-api]
+    user: "1000:1000"
+    entrypoint: ["python", "-c", "import time; time.sleep(3600)"]
+    volumes: [dast-payments-active-output:/dast/raw:ro]
+    network_mode: none
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-payments-active-monitor:
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-payments-active-api]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/monitor-payments-active-scan.py"]
+    environment: {DAST_PAYMENTS_ACTIVE_CONSENT: "${DAST_PAYMENTS_ACTIVE_CONSENT:-}", DAST_PAYMENTS_ACTIVE_RUN_ID: "${DAST_PAYMENTS_ACTIVE_RUN_ID:-}"}
+    depends_on: {zap-payments-active: {condition: service_started}}
+    volumes: [./api:/dast/api:ro, dast-payments-active-control:/dast/control]
+    networks: [dast-payments-active-token-bridge]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
+  dast-payments-active-report-sanitizer:
+    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    profiles: [dast-payments-active-api]
+    user: "1000:1000"
+    entrypoint: ["python", "/dast/api/sanitize-active-output.py", "/dast/raw", "/dast/reports", "payments"]
+    volumes: [./api:/dast/api:ro, ./reports:/dast/reports, dast-payments-active-output:/dast/raw]
+    network_mode: none
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"
+
 volumes:
   clients-db-data: {name: conecta_dast_clients_db_data}
   products-db-data: {name: conecta_dast_products_db_data}
@@ -786,6 +922,18 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: uid=1000,gid=1000,mode=0700,size=64m
+  dast-payments-active-token:
+    name: conecta_dast_payments_active_token
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: uid=1000,gid=1000,mode=0700,size=1m}
+  dast-payments-active-control:
+    name: conecta_dast_payments_active_control
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: uid=1000,gid=1000,mode=0700,size=1m}
+  dast-payments-active-output:
+    name: conecta_dast_payments_active_output
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: uid=1000,gid=1000,mode=0700,size=64m}
 
 networks:
   dast:
@@ -839,6 +987,14 @@ networks:
     name: conecta_dast_news_gateway_preflight_keycloak_network
     driver: bridge
     internal: true
+  dast-payments-gateway-preflight:
+    name: conecta_dast_payments_gateway_preflight_network
+    driver: bridge
+    internal: true
+  dast-payments-gateway-preflight-keycloak:
+    name: conecta_dast_payments_gateway_preflight_keycloak_network
+    driver: bridge
+    internal: true
   dast-scanner:
     name: conecta_dast_scanner_network
     driver: bridge
@@ -855,12 +1011,24 @@ networks:
     name: conecta_dast_news_scanner_network
     driver: bridge
     internal: true
+  dast-payments-scanner:
+    name: conecta_dast_payments_scanner_network
+    driver: bridge
+    internal: true
   dast-news-active-token-keycloak:
     name: conecta_dast_news_active_token_keycloak_network
     driver: bridge
     internal: true
   dast-news-active-token-bridge:
     name: conecta_dast_news_active_token_bridge_network
+    driver: bridge
+    internal: true
+  dast-payments-active-token-keycloak:
+    name: conecta_dast_payments_active_token_keycloak_network
+    driver: bridge
+    internal: true
+  dast-payments-active-token-bridge:
+    name: conecta_dast_payments_active_token_bridge_network
     driver: bridge
     internal: true
   clients-db-network:
