@@ -69,9 +69,25 @@ with tempfile.TemporaryDirectory() as directory:
     else: raise AssertionError("Payments immutable plan guard accepted a changed alert limit")
 
 assert services["dast-payments-contract-collector"]["network_mode"] == "none"
-assert services["dast-payments-gateway-preflight"]["networks"] == ["dast-payments-gateway-preflight", "dast-payments-gateway-preflight-keycloak"]
+payments_preflight_service = services["dast-payments-gateway-preflight"]
+assert payments_preflight_service["image"] == "conecta-dast-keycloak-jwt-validator:python3.13.15-openssl3.5.7-r0"
+assert payments_preflight_service["pull_policy"] == "build"
+assert payments_preflight_service["build"] == {"context": "./api", "dockerfile": "Dockerfile.jwt-validator"}
+assert payments_preflight_service["user"] == "1000:1000"
+assert payments_preflight_service["read_only"] is True
+assert payments_preflight_service["tmpfs"] == ["/tmp"]
+assert payments_preflight_service["security_opt"] == ["no-new-privileges:true"]
+assert payments_preflight_service["cap_drop"] == ["ALL"]
+assert payments_preflight_service["networks"] == ["dast-payments-gateway-preflight", "dast-payments-gateway-preflight-keycloak"]
 assert {name for name, service in services.items() if "dast-payments-gateway-preflight" in service.get("networks", [])} == {"api-gateway", "dast-payments-gateway-preflight"}
 assert {name for name, service in services.items() if "dast-payments-gateway-preflight-keycloak" in service.get("networks", [])} == {"keycloak", "dast-payments-gateway-preflight"}
+validator_dockerfile = (ROOT / "api" / "Dockerfile.jwt-validator").read_text(encoding="utf-8")
+preflight_source = (ROOT / "api" / "validate-payments-gateway-contract.py").read_text(encoding="utf-8")
+assert "FROM python@sha256:" in validator_dockerfile
+assert "openssl=3.5.7-r0" in validator_dockerfile
+assert 'expected_audiences=validator["PAYMENTS_REQUIRED_AUDIENCES"]' in preflight_source
+assert 'claims.get("realm_access", {}).get("roles") != [expected_role]' in preflight_source
+assert issuer.PAYMENTS_REQUIRED_AUDIENCES == frozenset({"payments-service"})
 assert services["dast-payments-active-token-runner"]["networks"] == ["dast-payments-active-token-keycloak"]
 assert {name for name, service in services.items() if "dast-payments-active-token-keycloak" in service.get("networks", [])} == {"keycloak", "dast-payments-active-token-runner"}
 assert services["zap-payments-active"]["networks"] == ["dast-payments-scanner", "dast-payments-active-token-bridge"]

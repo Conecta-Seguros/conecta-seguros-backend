@@ -558,7 +558,10 @@ services:
 
   dast-payments-gateway-preflight:
     # The only Payments proof route is Keycloak then the gateway; no direct service connectivity.
-    image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+    # Reuse the pinned OpenSSL validator so the RS256/JWKS proof cannot fall back to decode-only JWT handling.
+    image: conecta-dast-keycloak-jwt-validator:python3.13.15-openssl3.5.7-r0
+    pull_policy: build
+    build: {context: ./api, dockerfile: Dockerfile.jwt-validator}
     profiles: [dast-payments-gateway-preflight]
     user: "1000:1000"
     entrypoint: ["python", "/dast/api/validate-payments-gateway-contract.py"]
