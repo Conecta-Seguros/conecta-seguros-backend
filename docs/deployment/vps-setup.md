@@ -2,12 +2,33 @@
 
 How to configure a new VPS and re-enable deployments. State as of 2026-11-30.
 
-## Before you start
+## Short path
 
-- Every deploy workflow is **disabled** in GitHub. Keep it that way until the server is ready.
-- Check that the pending pull requests are merged. At the time of writing they were open because the dependency security scan failed.
-- **Missing files:** the workflows expect `docker-compose-<service>.yml` and `.env-<service>` in `/opt/conecta-seguros-backend` on the server. Those files are not in any repository. Recover them from a backup of the old server or write them again. `docker/docker-compose.yml` only describes local infrastructure.
-- **Open decision:** the services deploy with Docker Compose, but `discovery-server` deploys to k3s using `infrastructure/k3s`. Decide which model the new server follows. The k3s templates also configure FusionAuth, while the services expect Keycloak variables.
+1. Check that the production zip holds database dumps, every `docker-compose-<service>.yml`, every `.env-<service>`, and the identity provider and Redis data you need. Those compose and env files are in no repository.
+2. Restore them on the new VPS under `/opt/conecta-seguros-backend` and start the databases, Redis and the identity provider.
+3. Set the GitHub secrets in each repository (section 1).
+4. Enable the workflow of one service (section 5), **then** merge its pull request. Merging while the workflow is disabled deploys nothing.
+5. Verify the service (section 6) before moving to the next one, in this order:
+
+| Order | Pull request | Merge into |
+|---|---|---|
+| 1 | discovery-server #25 | `main` |
+| 2 | clients-service #111 (no file changes, only triggers the deployment) | `develop` |
+| 3 | products-service #97 | `develop` |
+| 4 | payments-service #32 | `develop` |
+| 5 | news-service #25 | `develop` |
+| 6 | api-gateway #25 | `develop` |
+
+Merge conecta-seguros-backend #4 last. It deploys nothing.
+
+Use a merge commit, not squash, so the root repository's submodule pointers stay valid.
+
+## Known issues
+
+- The pull requests of `news-service`, `payments-service` and `products-service` show a failing security check. Two to four critical Spring Framework advisories remain, fixed only in Spring Framework 7 (Spring Boot 4). The deploy workflows report vulnerabilities without blocking, so the merge still deploys. Plan that migration.
+- GitHub may require a review or a bypass to merge some pull requests.
+- `discovery-server` deploys to k3s using `infrastructure/k3s`, while the other services use Docker Compose. Decide which model the new server follows before step 4. The k3s templates configure FusionAuth, while the services expect Keycloak variables.
+- Runtime images were not built or started during preparation.
 
 ## 1. GitHub secrets
 
