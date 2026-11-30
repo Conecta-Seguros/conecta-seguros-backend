@@ -19,9 +19,7 @@ This is a **Git submodules-based monorepo**. Each service is an independent Git 
 3. **clients-service** (port 8032) - Client/insured persons management (8 bounded contexts)
 4. **products-service** (port 8033) - Insurance products, plans, policies, customer-product relationships
 5. **payments-service** - Payment processing and financial transactions
-6. **news-service** - News and announcements management
-7. **reports-service** - Report generation and analytics
-8. **batch-processor** - Batch processing jobs
+6. **news-service** - New products and discounts
 
 ### Infrastructure
 
@@ -210,12 +208,14 @@ service/
 ### Monitoring & Observability
 
 Each service exposes:
+
 - **Health:** `/actuator/health` (liveness and readiness probes)
 - **Info:** `/actuator/info` (application metadata)
 - **Metrics:** `/actuator/metrics` (application metrics)
 - **Prometheus:** `/actuator/prometheus` (Prometheus-formatted metrics)
 
 Health check groups:
+
 - **Liveness:** `livenessState`, `diskSpace`
 - **Readiness:** `readinessState`, `db`, `redis`, `eureka`
 
@@ -225,6 +225,7 @@ Health check groups:
 
 - **Main Branch:** `develop` (default branch for PRs and auto-deployment)
 - **Commit Messages:** Follow conventional commits format:
+
   ```
   <type>(<scope>): <subject>
 
@@ -264,6 +265,7 @@ Health check groups:
 ### Lombok Usage
 
 Extensive use of Lombok annotations:
+
 - `@Slf4j` - Logging
 - `@Builder` - Builder pattern
 - `@Value` - Immutable value objects
@@ -285,6 +287,7 @@ Extensive use of Lombok annotations:
 RESTful APIs following pattern: `/api/v1/{service}/{entity}`
 
 Standard operations:
+
 - `POST /api/v1/{service}/{entity}` - Create
 - `GET /api/v1/{service}/{entity}/{id}` - Get by ID
 - `PUT /api/v1/{service}/{entity}/{id}` - Update
@@ -294,6 +297,7 @@ Standard operations:
 - Status change operations (e.g., `PUT /api/v1/{service}/{entity}/activate/{id}`)
 
 Response format:
+
 ```json
 {
   "message": "Operation successful",
@@ -302,6 +306,7 @@ Response format:
 ```
 
 Error format:
+
 ```json
 {
   "message": "Error description",
@@ -411,7 +416,6 @@ KEYCLOAK_ADMIN_PASSWORD=<password>
 - `products_db` (port 5435)
 - `payments_db` (port 5436)
 - `news_db` (port 5437)
-- `reports_db` (port 5438)
 - `keycloak_db` (port 5439)
 - `redis_cache` (port 6379)
 - `keycloak` (port 8181)
@@ -430,6 +434,7 @@ Container naming: `conecta-<service-name>-service`
 ## API Documentation
 
 Each service exposes Swagger UI:
+
 - **URL:** `http://localhost:{PORT}/swagger-ui.html`
 - **OpenAPI JSON:** `http://localhost:{PORT}/v3/openapi.json`
 
@@ -449,6 +454,7 @@ Each service exposes Swagger UI:
 ## Service-Specific Documentation
 
 For detailed service-specific information, refer to each service's CLAUDE.md:
+
 - `clients-service/CLAUDE.md` - Client management (8 bounded contexts)
 - `products-service/CLAUDE.md` - Products, plans, policies, customer-product relationships
 - `news-service/CLAUDE.md` - News and announcements

@@ -44,10 +44,14 @@ def expected_issuer(realm: str) -> str:
     return f"{CANONICAL_BASE_URL}/realms/{realm}"
 
 
-def request_json(url: str, *, data: bytes | None = None) -> dict:
+def request_json(url: str, *, data: bytes | None = None, basic_auth: tuple[str, str] | None = None) -> dict:
     headers = {"Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
+    if basic_auth is not None:
+        client_id, client_secret = basic_auth
+        credentials = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {credentials}"
     request = Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
     try:
         with urlopen(request, timeout=10) as response:
@@ -235,11 +239,13 @@ def main() -> int:
         discovery["token_endpoint"],
         data=urlencode({
             "grant_type": "password",
-            "client_id": require_environment("DAST_API_CLIENT_ID"),
-            "client_secret": require_environment("DAST_API_CLIENT_SECRET"),
             "username": require_environment("DAST_API_USERNAME"),
             "password": require_environment("DAST_API_PASSWORD"),
         }).encode("utf-8"),
+        basic_auth=(
+            require_environment("DAST_API_CLIENT_ID"),
+            require_environment("DAST_API_CLIENT_SECRET"),
+        ),
     )
     token = token_response.get("access_token")
     if not isinstance(token, str):

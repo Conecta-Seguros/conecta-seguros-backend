@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "caicedo-seguros-api-specification": {
+      "type": "local",
+      "command": [
+        "npx",
+        "-y",
+        "apidog-mcp-server@0.0.17",
+        "--project-id=998002"
+      ],
+      "enabled": true,
+      "environment": {
+        "APIDOG_ACCESS_TOKEN": "{env:APIDOG_ACCESS_TOKEN}"
+      }
+    }
+  }
+}

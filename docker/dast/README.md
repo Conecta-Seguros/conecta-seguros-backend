@@ -44,6 +44,22 @@ docker compose --env-file docker/dast/.env -f docker/dast/docker-compose.yml con
 
 This is a syntax/interpolation check only. It does not create, start, contact, or scan containers.
 
+Before a collector or report sanitizer writes to the ignored host bind mount, prepare it for the
+fixed non-root runtime identity (UID/GID `1000:1000`):
+
+```bash
+sh docker/dast/prepare-reports-directory.sh
+```
+
+The directory must be owned by `1000:1000` with mode `0700`. This permits the non-root helpers to
+publish only their generated contracts and sanitized reports, while keeping other host users out.
+If an earlier Docker run created it as root, repair it explicitly on the host; do not run a helper
+as root or make the bind mount group/world-writable:
+
+```bash
+sudo install -d -o 1000 -g 1000 -m 0700 docker/dast/reports
+```
+
 ## Phase 2: build and start the isolated topology
 
 After authorization to operate Docker locally:
@@ -222,7 +238,8 @@ or News IDs/accounts. The collector is offline and non-scanning. The preflight r
 and the gateway, at 1 RPS, and never calls a service directly.
 
 ```bash
-DAST_PAYMENTS_READONLY_CONSENT=I_HAVE_FRESH_PAYMENTS_READONLY_DAST_AUTHORIZATION \
+sh docker/dast/prepare-reports-directory.sh && \
+  DAST_PAYMENTS_READONLY_CONSENT=I_HAVE_FRESH_PAYMENTS_READONLY_DAST_AUTHORIZATION \
   docker compose --env-file docker/dast/.env -f docker/dast/docker-compose.yml \
   --profile dast-payments-contract-collector run --rm dast-payments-contract-collector
 ```

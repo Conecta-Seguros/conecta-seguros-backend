@@ -43,6 +43,10 @@
       "env": "${PAYMENTSDATABASE_URL}",
       "trust": true,
       "description": "Base de datos de pagos"
+    },
+    "mermaid-mcp": {
+      "url": "https://mcp.mermaid.ai/mcp",
+      "type": "http"
     }
   }
 }
