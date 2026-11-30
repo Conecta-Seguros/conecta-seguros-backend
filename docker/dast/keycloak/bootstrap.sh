@@ -147,12 +147,21 @@ kcadm config credentials \
   --user "$KEYCLOAK_ADMIN_USERNAME" \
   --password "$KEYCLOAK_ADMIN_PASSWORD" >/dev/null
 
+realm_details() {
+  kcadm get "realms/$KEYCLOAK_REALM"
+}
+
 realm_exists() {
-  kcadm get "realms/$KEYCLOAK_REALM" >/dev/null 2>&1
+  realm_catalog=$(kcadm get realms --fields realm) || exit 1
+  normalized_realm_catalog=$(printf '%s' "$realm_catalog" | tr -d '[:space:]')
+  case "$normalized_realm_catalog" in
+    *"\"realm\":\"$KEYCLOAK_REALM\""*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 realm_is_managed_by_this_environment() {
-  realm_details=$(kcadm get "realms/$KEYCLOAK_REALM" 2>/dev/null) || return 1
+  realm_details=$(realm_details) || exit 1
   normalized_realm_details=$(printf '%s' "$realm_details" | tr -d '[:space:]')
 
   case "$normalized_realm_details" in
@@ -180,26 +189,81 @@ else
 fi
 
 client_uuid() {
-  kcadm get clients -r "$KEYCLOAK_REALM" -q "clientId=$1" --fields id \
+  client_details=$(kcadm get clients -r "$KEYCLOAK_REALM" -q "clientId=$1" --fields id) || return 1
+  CLIENT_UUID=$(printf '%s' "$client_details" \
     | tr -d '\n' \
-    | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+    | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+}
+
+client_secret() {
+  client_details=$(kcadm get "clients/$1/client-secret" -r "$KEYCLOAK_REALM") || return 1
+  CLIENT_SECRET_VALUE=$(printf '%s' "$client_details" \
+    | tr -d '\n' \
+    | sed -n 's/.*"value"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+}
+
+require_client() {
+  client_id=$1
+  expected_secret=$2
+  expected_direct_grants=$3
+  expected_standard_flow=$4
+  expected_service_accounts=$5
+  client_uuid "$client_id" || exit 1
+  client_id_value=$CLIENT_UUID
+  [ -n "$client_id_value" ] || { printf '%s\n' "Keycloak client '$client_id' was not discovered." >&2; exit 1; }
+
+  details=$(kcadm get "clients/$client_id_value" -r "$KEYCLOAK_REALM") || exit 1
+  normalized_details=$(printf '%s' "$details" | tr -d '[:space:]')
+  for required_property in \
+    "\"clientId\":\"$client_id\"" \
+    '"protocol":"openid-connect"' \
+    '"clientAuthenticatorType":"client-secret"' \
+    '"publicClient":false' \
+    "\"directAccessGrantsEnabled\":$expected_direct_grants" \
+    "\"standardFlowEnabled\":$expected_standard_flow" \
+    "\"serviceAccountsEnabled\":$expected_service_accounts"; do
+    case "$normalized_details" in
+      *"$required_property"*) ;;
+      *) printf '%s\n' "Keycloak client '$client_id' does not have the required configuration." >&2; exit 1 ;;
+    esac
+  done
+
+  client_secret "$client_id_value" || exit 1
+  actual_secret=$CLIENT_SECRET_VALUE
+  [ "$actual_secret" = "$expected_secret" ] || { printf '%s\n' "Keycloak client '$client_id' is not bound to its configured secret." >&2; exit 1; }
 }
 
 ensure_client() {
   client_id=$1
   secret=$2
   settings=$3
-  if [ -z "$(client_uuid "$client_id")" ]; then
+  client_uuid "$client_id" || exit 1
+  if [ -z "$CLIENT_UUID" ]; then
     set -- \
       -s "clientId=$client_id" \
       -s protocol=openid-connect \
-      -s publicClient=false \
-      -s "secret=$secret"
+      -s clientAuthenticatorType=client-secret \
+      -s publicClient=false
     for setting in $settings; do
       set -- "$@" -s "$setting"
     done
     kcadm create clients -r "$KEYCLOAK_REALM" "$@" >/dev/null
   fi
+  client_uuid "$client_id" || exit 1
+  client_id_value=$CLIENT_UUID
+  [ -n "$client_id_value" ] || { printf '%s\n' "Keycloak client '$client_id' was not created." >&2; exit 1; }
+
+  set -- \
+    -s "clientId=$client_id" \
+    -s protocol=openid-connect \
+    -s clientAuthenticatorType=client-secret \
+    -s publicClient=false
+  for setting in $settings; do
+    set -- "$@" -s "$setting"
+  done
+  kcadm update "clients/$client_id_value" -r "$KEYCLOAK_REALM" "$@" >/dev/null
+  kcadm update "clients/$client_id_value/client-secret" -r "$KEYCLOAK_REALM" \
+    -s "value=$secret" >/dev/null
 }
 
 ensure_client "$KEYCLOAK_CLIENT_ID" "$KEYCLOAK_CLIENT_SECRET" \
@@ -213,8 +277,9 @@ ensure_audience_mapper() {
   client_id=$1
   audience=$2
   mapper_name="dast-audience-$audience"
-  client_id_value=$(client_uuid "$client_id")
-  mapper_details=$(kcadm get "clients/$client_id_value/protocol-mappers/models" -r "$KEYCLOAK_REALM")
+  client_uuid "$client_id" || exit 1
+  client_id_value=$CLIENT_UUID
+  mapper_details=$(kcadm get "clients/$client_id_value/protocol-mappers/models" -r "$KEYCLOAK_REALM") || exit 1
   normalized_mapper_details=$(printf '%s' "$mapper_details" | tr -d '[:space:]')
   case "$normalized_mapper_details" in
     *"\"name\":\"$mapper_name\""*) return 0 ;;
@@ -242,12 +307,28 @@ ensure_client "$DAST_NEWS_CONSULTANT_CLIENT_ID" "$DAST_NEWS_CONSULTANT_CLIENT_SE
 ensure_audience_mapper "$DAST_NEWS_CLIENT_ID" news-service
 ensure_audience_mapper "$DAST_NEWS_CONSULTANT_CLIENT_ID" news-service
 
-if ! kcadm get "roles/$DAST_API_REALM_ROLE" -r "$KEYCLOAK_REALM" >/dev/null 2>&1; then
+role_exists() {
+  role_name=$1
+  role_catalog=$(kcadm get roles -r "$KEYCLOAK_REALM" --fields name) || exit 1
+  normalized_role_catalog=$(printf '%s' "$role_catalog" | tr -d '[:space:]')
+  case "$normalized_role_catalog" in
+    *"\"name\":\"$role_name\""*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+role_names() {
+  printf '%s' "$1" \
+    | tr '}' '\n' \
+    | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._:-]*\)".*/\1/p'
+}
+
+if ! role_exists "$DAST_API_REALM_ROLE"; then
   kcadm create roles -r "$KEYCLOAK_REALM" -s "name=$DAST_API_REALM_ROLE" >/dev/null
 fi
 
 for required_role in CONSULTA CONSULTANT; do
-  if ! kcadm get "roles/$required_role" -r "$KEYCLOAK_REALM" >/dev/null 2>&1; then
+  if ! role_exists "$required_role"; then
     kcadm create roles -r "$KEYCLOAK_REALM" -s "name=$required_role" >/dev/null
   fi
 done
@@ -257,26 +338,28 @@ ensure_exact_user_role() {
   password=$2
   role=$3
   email=$4
-  user_id=$(kcadm get users -r "$KEYCLOAK_REALM" -q "username=$username" --fields id \
+  user_details=$(kcadm get users -r "$KEYCLOAK_REALM" -q "username=$username" --fields id) || exit 1
+  user_id=$(printf '%s' "$user_details" \
     | tr -d '\n' \
     | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
   if [ -z "$user_id" ]; then
     user_id=$(kcadm create users -r "$KEYCLOAK_REALM" \
       -s "username=$username" -s enabled=true -s "email=$email" \
-      -s "firstName=DAST" -s "lastName=News Read Only" -s emailVerified=true -i)
-    kcadm set-password -r "$KEYCLOAK_REALM" --userid "$user_id" --new-password "$password" --temporary=false
+      -s "firstName=DAST" -s "lastName=News Read Only" -s emailVerified=true -i) || exit 1
   fi
+  [ -n "$user_id" ] || { printf '%s\n' "Keycloak user '$username' was not created." >&2; exit 1; }
+  kcadm set-password -r "$KEYCLOAK_REALM" --userid "$user_id" --new-password "$password" --temporary=false
   kcadm update "users/$user_id" -r "$KEYCLOAK_REALM" -s enabled=true -s "email=$email" \
     -s "firstName=DAST" -s "lastName=News Read Only" -s emailVerified=true -s requiredActions=[] >/dev/null
-  kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$username" \
-    | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._:-]*\)".*/\1/p' \
+  direct_roles=$(kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$username") || exit 1
+  role_names "$direct_roles" \
     | while IFS= read -r assigned_role; do
         [ -n "$assigned_role" ] || continue
         kcadm remove-roles -r "$KEYCLOAK_REALM" --uusername "$username" --rolename "$assigned_role" >/dev/null
       done
   kcadm add-roles -r "$KEYCLOAK_REALM" --uusername "$username" --rolename "$role" >/dev/null
-  effective_roles=$(kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$username" --effective \
-    | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._:-]*\)".*/\1/p')
+  effective_role_details=$(kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$username" --effective) || exit 1
+  effective_roles=$(role_names "$effective_role_details")
   [ "$effective_roles" = "$role" ] || { printf '%s\n' "DAST user effective realm roles are not exactly the required role; bootstrap is blocked." >&2; exit 1; }
 }
 
@@ -290,13 +373,14 @@ ensure_client "$DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID" "$DAST_PAYMENTS_NONFINANCI
   "standardFlowEnabled=false directAccessGrantsEnabled=true serviceAccountsEnabled=false"
 ensure_audience_mapper "$DAST_PAYMENTS_CLIENT_ID" payments-service
 ensure_audience_mapper "$DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID" payments-service
-if ! kcadm get "roles/PAGOS_CONSULTA" -r "$KEYCLOAK_REALM" >/dev/null 2>&1; then
+if ! role_exists PAGOS_CONSULTA; then
   kcadm create roles -r "$KEYCLOAK_REALM" -s "name=PAGOS_CONSULTA" >/dev/null
 fi
 ensure_exact_user_role "$DAST_PAYMENTS_USERNAME" "$DAST_PAYMENTS_PASSWORD" PAGOS_CONSULTA "dast-payments-consulta@dast.invalid"
 ensure_exact_user_role "$DAST_PAYMENTS_NONFINANCIAL_USERNAME" "$DAST_PAYMENTS_NONFINANCIAL_PASSWORD" CONSULTANT "dast-payments-nonfinancial@dast.invalid"
 
-user_id=$(kcadm get users -r "$KEYCLOAK_REALM" -q "username=$DAST_API_USERNAME" --fields id \
+user_details=$(kcadm get users -r "$KEYCLOAK_REALM" -q "username=$DAST_API_USERNAME" --fields id) || exit 1
+user_id=$(printf '%s' "$user_details" \
   | tr -d '\n' \
   | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
 if [ -z "$user_id" ]; then
@@ -307,10 +391,11 @@ if [ -z "$user_id" ]; then
     -s "firstName=DAST" \
     -s "lastName=Read Only" \
     -s emailVerified=true \
-    -i)
-  kcadm set-password -r "$KEYCLOAK_REALM" --userid "$user_id" \
-    --new-password "$DAST_API_PASSWORD" --temporary=false
+    -i) || exit 1
 fi
+[ -n "$user_id" ] || { printf '%s\n' "Keycloak user '$DAST_API_USERNAME' was not created." >&2; exit 1; }
+kcadm set-password -r "$KEYCLOAK_REALM" --userid "$user_id" \
+  --new-password "$DAST_API_PASSWORD" --temporary=false
 
 # Keycloak's default user profile requires these fields for direct grants. Keep the identity
 # synthetic and stable, and repair pre-existing users created by earlier bootstrap versions.
@@ -323,8 +408,8 @@ kcadm update "users/$user_id" -r "$KEYCLOAK_REALM" \
   -s requiredActions=[] >/dev/null
 # Reconcile role mappings instead of merely adding the approved role. Direct mappings inherited
 # from an older run are revoked; then effective mappings must be exactly the configured role.
-kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME" \
-  | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._:-]*\)".*/\1/p' \
+direct_roles=$(kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME") || exit 1
+role_names "$direct_roles" \
   | while IFS= read -r assigned_role; do
       [ -n "$assigned_role" ] || continue
       kcadm remove-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME" --rolename "$assigned_role" >/dev/null
@@ -332,11 +417,22 @@ kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME" \
 kcadm add-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME" \
   --rolename "$DAST_API_REALM_ROLE" >/dev/null
 
-effective_roles=$(kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME" --effective \
-  | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._:-]*\)".*/\1/p')
+effective_role_details=$(kcadm get-roles -r "$KEYCLOAK_REALM" --uusername "$DAST_API_USERNAME" --effective) || exit 1
+effective_roles=$(role_names "$effective_role_details")
 if [ "$effective_roles" != "$DAST_API_REALM_ROLE" ]; then
   printf '%s\n' "DAST user effective realm roles are not exactly DAST_API_REALM_ROLE; bootstrap is blocked." >&2
   exit 1
 fi
+
+# Completion is a receipt, not an optimistic log line: every object required by dependent
+# services must still be discoverable and have its intended confidential/direct-grant binding.
+realm_is_managed_by_this_environment || reject_realm "realm discovery or management markers are absent after bootstrap"
+require_client "$KEYCLOAK_CLIENT_ID" "$KEYCLOAK_CLIENT_SECRET" false true false
+require_client products-service-internal "$CLIENTS_SERVICE_INTERNAL_CLIENT_SECRET" false false true
+require_client "$DAST_API_CLIENT_ID" "$DAST_API_CLIENT_SECRET" true false false
+require_client "$DAST_NEWS_CLIENT_ID" "$DAST_NEWS_CLIENT_SECRET" true false false
+require_client "$DAST_NEWS_CONSULTANT_CLIENT_ID" "$DAST_NEWS_CONSULTANT_CLIENT_SECRET" true false false
+require_client "$DAST_PAYMENTS_CLIENT_ID" "$DAST_PAYMENTS_CLIENT_SECRET" true false false
+require_client "$DAST_PAYMENTS_NONFINANCIAL_CLIENT_ID" "$DAST_PAYMENTS_NONFINANCIAL_CLIENT_SECRET" true false false
 
 printf '%s\n' "Local Keycloak bootstrap completed. No application authentication was verified."

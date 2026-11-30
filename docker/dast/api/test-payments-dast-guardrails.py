@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -69,6 +70,17 @@ with tempfile.TemporaryDirectory() as directory:
     else: raise AssertionError("Payments immutable plan guard accepted a changed alert limit")
 
 assert services["dast-payments-contract-collector"]["network_mode"] == "none"
+payments_collector_service = services["dast-payments-contract-collector"]
+assert payments_collector_service["user"] == "1000:1000"
+assert payments_collector_service["volumes"] == ["./api:/dast/api:ro", "./reports:/dast/reports"]
+assert payments_collector_service["read_only"] is True
+assert payments_collector_service["tmpfs"] == ["/tmp"]
+reports_setup = ROOT / "prepare-reports-directory.sh"
+reports_setup_source = reports_setup.read_text(encoding="utf-8")
+assert "required_uid=1000" in reports_setup_source and "required_gid=1000" in reports_setup_source
+assert "mode 0700" in reports_setup_source and "must not be a symlink" in reports_setup_source
+assert "sudo install -d -o $required_uid -g $required_gid -m 0700 $reports_dir" in reports_setup_source
+assert 'OUTPUT.mkdir(parents=True, exist_ok=True)' in (ROOT / "api" / "prepare-payments-readonly-contract.py").read_text(encoding="utf-8")
 payments_preflight_service = services["dast-payments-gateway-preflight"]
 assert payments_preflight_service["image"] == "conecta-dast-keycloak-jwt-validator:python3.13.15-openssl3.5.7-r0"
 assert payments_preflight_service["pull_policy"] == "build"
@@ -76,6 +88,7 @@ assert payments_preflight_service["build"] == {"context": "./api", "dockerfile":
 assert payments_preflight_service["user"] == "1000:1000"
 assert payments_preflight_service["read_only"] is True
 assert payments_preflight_service["tmpfs"] == ["/tmp"]
+assert payments_preflight_service["volumes"] == ["./api:/dast/api:ro", "./reports:/dast/reports:ro"]
 assert payments_preflight_service["security_opt"] == ["no-new-privileges:true"]
 assert payments_preflight_service["cap_drop"] == ["ALL"]
 assert payments_preflight_service["networks"] == ["dast-payments-gateway-preflight", "dast-payments-gateway-preflight-keycloak"]
@@ -98,6 +111,74 @@ for service in ("dast-payments-active-token-runner", "zap-payments-active", "das
     assert "dast-active-" not in str(services[service]) and "dast-news-active-" not in str(services[service])
 for volume in ("dast-payments-active-token", "dast-payments-active-control", "dast-payments-active-output"):
     assert compose["volumes"][volume]["driver_opts"]["type"] == "tmpfs"
+    assert "mode=0700" in compose["volumes"][volume]["driver_opts"]["o"]
+
+with tempfile.TemporaryDirectory() as directory:
+    setup_root = Path(directory) / "dast"
+    setup_root.mkdir()
+    setup = setup_root / "prepare-reports-directory.sh"
+    setup.write_bytes(reports_setup.read_bytes())
+    setup.chmod(0o755)
+    result = subprocess.run(["/bin/sh", str(setup)], text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+    reports = setup_root / "reports"
+    assert reports.is_dir() and reports.stat().st_uid == 1000 and reports.stat().st_gid == 1000
+    assert reports.stat().st_mode & 0o777 == 0o700
+
+with tempfile.TemporaryDirectory() as directory:
+    setup_root = Path(directory) / "dast"
+    setup_root.mkdir()
+    setup = setup_root / "prepare-reports-directory.sh"
+    setup.write_bytes(reports_setup.read_bytes())
+    setup.chmod(0o755)
+    reports = setup_root / "reports"
+    reports.mkdir(mode=0o700)
+    fake_bin = Path(directory) / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "stat").write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"-c\" ] && [ \"$2\" = \"%u:%g\" ]; then\n"
+        "  printf '%s\\n' '999:1000'\n"
+        "else\n"
+        f"  exec {shutil.which('stat')} \"$@\"\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "stat").chmod(0o755)
+    result = subprocess.run(
+        ["/bin/sh", str(setup)],
+        env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "is 999:1000 mode 700; require UID/GID 1000:1000 mode 0700" in result.stderr
+
+with tempfile.TemporaryDirectory() as directory:
+    setup_root = Path(directory) / "dast"
+    setup_root.mkdir()
+    setup = setup_root / "prepare-reports-directory.sh"
+    setup.write_bytes(reports_setup.read_bytes())
+    setup.chmod(0o755)
+    reports = setup_root / "reports"
+    reports.mkdir(mode=0o755)
+    result = subprocess.run(["/bin/sh", str(setup)], text=True, capture_output=True, check=False)
+    assert result.returncode != 0
+    assert "mode 755; require UID/GID 1000:1000 mode 0700" in result.stderr
+
+with tempfile.TemporaryDirectory() as directory:
+    setup_root = Path(directory) / "dast"
+    setup_root.mkdir()
+    setup = setup_root / "prepare-reports-directory.sh"
+    setup.write_bytes(reports_setup.read_bytes())
+    setup.chmod(0o755)
+    target = Path(directory) / "reports-target"
+    target.mkdir()
+    (setup_root / "reports").symlink_to(target, target_is_directory=True)
+    result = subprocess.run(["/bin/sh", str(setup)], text=True, capture_output=True, check=False)
+    assert result.returncode != 0
+    assert "must not be a symlink" in result.stderr
 
 contract = {"openapi": "3.1.0", "servers": [{"url": runner.TARGET}], "paths": {runner.PATH: {"get": {"parameters": [{"name": name, "in": "query", "required": True, "schema": {"const": int(value) if value.isdigit() else value == "true" if value in {"true", "false"} else value}} for name, value in runner.QUERY.items()]}}}}
 payload = json.dumps(contract, sort_keys=True).encode()
@@ -110,6 +191,11 @@ for mutation in (("servers", [{"url": "http://payments-service:8035"}]), ("paths
     else: raise AssertionError(f"unsafe Payments contract mutation was accepted: {mutation[0]}")
 
 bootstrap = ROOT / "keycloak" / "bootstrap.sh"
+bootstrap_source = bootstrap.read_text(encoding="utf-8")
+assert '"clientAuthenticatorType":"client-secret"' in bootstrap_source
+assert '-s clientAuthenticatorType=client-secret' in bootstrap_source
+assert '"clients/$client_id_value/client-secret"' in bootstrap_source
+assert '-s "value=$secret"' in bootstrap_source
 bootstrap_environment = {
     "KEYCLOAK_URL": "http://keycloak:8181", "KEYCLOAK_ADMIN_USERNAME": "admin", "KEYCLOAK_ADMIN_PASSWORD": "secret",
     "KEYCLOAK_REALM": "conecta-seguros-dast-test", "KEYCLOAK_CLIENT_ID": "gateway-client", "KEYCLOAK_CLIENT_SECRET": "secret",

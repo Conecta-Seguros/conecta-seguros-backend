@@ -74,11 +74,12 @@ runtime validations required before any disabled API/active plan can be consider
 
 ## Reproducibility and rotation
 
-The job is repeat-safe when `.env` values are unchanged. Existing client secrets and user passwords
-are left unchanged on repeated runs so a changed secret cannot silently diverge from Keycloak; the
-synthetic user's profile and realm-role mappings are deliberately reconciled. The realm-management
-token also must remain unchanged: a mismatch deliberately refuses the realm. To rotate a value, use
-a fresh explicitly reviewed local DAST Keycloak volume and run the bootstrap again. Do not export a
+The job is repeat-safe and declarative: each run reconciles client configuration and configured
+secrets, user passwords and profiles, and direct realm-role mappings before checking a terminal
+receipt. The receipt fails if the managed realm or any required client cannot be rediscovered, if a
+client is not confidential OIDC with its required flow flags, or if its configured secret does not
+match. The realm-management token must remain unchanged: a mismatch deliberately refuses the realm.
+To rotate a value, update the reviewed local `.env` value and rerun the bootstrap. Do not export a
 realm into this repository: exports can contain users and client secrets.
 
 The baseline ZAP plan is unauthenticated and does not use this account. Authenticated API or active
