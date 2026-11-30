@@ -50,7 +50,7 @@ local-performance-suite/
 
 # Logs
 infrastructure/k3s/scripts/.pf-pids
-infrastructure/k3s/scripts/.pf-logs!
+infrastructure/k3s/scripts/.pf-logs
 
 database/*.xlsx
 database/*.sql
