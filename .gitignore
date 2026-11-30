@@ -42,6 +42,15 @@ out/
 *.env
 secrets.yaml
 
+# Local DAST runtime output. Plans and environment examples remain versioned.
+docker/dast/reports/
+
+# Authenticated local performance suite and evidence. It intentionally contains no versioned secrets.
+local-performance-suite/
+
 # Logs
 infrastructure/k3s/scripts/.pf-pids
-infrastructure/k3s/scripts/.pf-logs
+infrastructure/k3s/scripts/.pf-logs!
+
+database/*.xlsx
+database/*.sql
